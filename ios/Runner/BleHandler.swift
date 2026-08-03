@@ -421,11 +421,10 @@ extension BleHandler: CBCentralManagerDelegate {
     // strong reference to, and connect() would then silently do nothing.
     discovered[key] = peripheral
 
-    let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? ""
     emit([
       "t": now(), "e": "discovered",
       "device": key,
-      "id": FlutterStandardTypedData(bytes: BleHandler.hexToData(name)),
+      "id": FlutterStandardTypedData(bytes: BleHandler.peerId(from: advertisementData)),
       "rssi": RSSI.intValue,
     ])
   }
@@ -456,6 +455,31 @@ extension BleHandler: CBCentralManagerDelegate {
   /// Parses the hex local name back into the ephemeral ID bytes. Anything that
   /// is not clean hex yields empty data rather than a partial ID — a stranger's
   /// device name must never be mistaken for a valid tag.
+  /// Extracts the peer's ephemeral ID from an advertisement, in whichever of the
+  /// two encodings the peer's platform was able to use.
+  ///
+  /// The two platforms cannot advertise alike. `CBPeripheralManager` accepts
+  /// only service UUIDs and a local name, so an iPhone sends the ID as hex in
+  /// the local name; Android has no such limit and sends it as service data,
+  /// where it costs fewer bytes and leaks no name.
+  ///
+  /// Both encodings must therefore be *read* here, not just the local one.
+  /// Reading only the local name meant an iPhone scanning an Android peer
+  /// recovered an empty ID, which fails authentication in Dart, so the peer was
+  /// discarded as not ours and the pair never elected roles or connected.
+  /// iPhone-to-iPhone and Android-to-Android worked; only the mixed pair broke.
+  static func peerId(from advertisementData: [String: Any]) -> Data {
+    // Service data first: an Android peer, and the cheaper encoding.
+    if let serviceData = advertisementData[CBAdvertisementDataServiceDataKey]
+      as? [CBUUID: Data], let id = serviceData[BleHandler.serviceUuid], !id.isEmpty
+    {
+      return id
+    }
+    // Local name as hex: an iOS peer.
+    let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? ""
+    return hexToData(name)
+  }
+
   static func hexToData(_ hex: String) -> Data {
     guard hex.count % 2 == 0, !hex.isEmpty else { return Data() }
     var out = Data(capacity: hex.count / 2)
