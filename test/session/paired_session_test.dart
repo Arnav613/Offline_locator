@@ -1,0 +1,217 @@
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:offline_location/ble/ephemeral_id.dart';
+import 'package:offline_location/core/pdr/pdr_config.dart';
+import 'package:offline_location/session/paired_session.dart';
+
+void main() {
+  late Directory temp;
+  late SessionStore store;
+
+  setUp(() {
+    temp = Directory.systemTemp.createTempSync('offline_location_session');
+    store = SessionStore(directory: () async => temp.path);
+  });
+
+  tearDown(() {
+    if (temp.existsSync()) temp.deleteSync(recursive: true);
+  });
+
+  PairedSession session({
+    DateTime? pairedAt,
+    Duration lifetime = PairedSession.defaultLifetime,
+    StepCalibration? calibration,
+  }) =>
+      PairedSession(
+        key: SessionKey.generate(),
+        pairedAt: pairedAt ?? DateTime(2026, 8, 2, 21),
+        peerName: 'Arnav',
+        lifetime: lifetime,
+        calibration: calibration,
+      );
+
+  group('PairedSession', () {
+    test('round-trips through JSON with its calibration', () {
+      final original = session(
+        calibration: StepCalibration(
+          weinbergK: 0.61,
+          gainSigma: 0.04,
+          distanceM: 420,
+          courseOffsetRad: 0.25,
+          measuredAt: DateTime(2026, 8, 2, 20, 30),
+        ),
+      );
+
+      final restored = PairedSession.fromJson(original.toJson());
+
+      expect(restored.key.bytes, original.key.bytes);
+      expect(restored.peerName, 'Arnav');
+      expect(restored.pairedAt, original.pairedAt);
+      expect(restored.lifetime, original.lifetime);
+      expect(restored.calibration!.weinbergK, closeTo(0.61, 1e-9));
+      expect(restored.calibration!.distanceM, closeTo(420, 1e-9));
+      expect(restored.calibration!.courseOffsetRad, closeTo(0.25, 1e-9));
+    });
+
+    test('round-trips with no calibration at all', () {
+      final restored = PairedSession.fromJson(session().toJson());
+      expect(restored.calibration, isNull);
+      expect(restored.isCalibrated, isFalse);
+    });
+
+    test('expires after its lifetime, on the wall clock', () {
+      final s = session(pairedAt: DateTime(2026, 8, 2, 21));
+      expect(s.isExpired(now: DateTime(2026, 8, 3, 8)), isFalse);
+      expect(s.isExpired(now: DateTime(2026, 8, 3, 9, 1)), isTrue);
+    });
+
+    test('remaining never goes negative', () {
+      final s = session(pairedAt: DateTime(2026, 8, 2, 21));
+      expect(s.remaining(now: DateTime(2026, 8, 4)), Duration.zero);
+    });
+
+    test('never puts the key in toString', () {
+      final s = session();
+      expect(s.toString().contains(s.key.toBase64()), isFalse);
+    });
+  });
+
+  group('engineConfig', () {
+    test('applies a calibrated gain and its narrower band', () {
+      final s = session(
+        calibration: StepCalibration(
+          weinbergK: 0.61,
+          gainSigma: 0.04,
+          distanceM: 400,
+          measuredAt: DateTime(2026, 8, 2),
+        ),
+      );
+
+      final config = s.engineConfig();
+
+      expect(config.pdr.stepLength.weinbergK, closeTo(0.61, 1e-9));
+      expect(config.pdr.stepLength.gainSigma, closeTo(0.04, 1e-9));
+    });
+
+    test('leaves every other tunable at its default', () {
+      // The alternative — a copy that enumerates every field — silently pins
+      // whatever the values were the day it was written, and stops tracking the
+      // config file it came from.
+      final s = session(
+        calibration: StepCalibration(
+          weinbergK: 0.61,
+          gainSigma: 0.04,
+          distanceM: 400,
+          measuredAt: DateTime(2026, 8, 2),
+        ),
+      );
+
+      const defaults = StepLengthConfig();
+      final tuned = s.engineConfig().pdr.stepLength;
+
+      expect(tuned.minStepM, defaults.minStepM);
+      expect(tuned.maxStepM, defaults.maxStepM);
+      expect(tuned.defaultStepM, defaults.defaultStepM);
+      expect(tuned.relativeSigma, defaults.relativeSigma);
+    });
+
+    test('ignores a gain solved over too little ground', () {
+      // A gain fitted over 40 m is arithmetic on GPS noise. Storing it is fine
+      // — the next walk can be compared against it — but applying it would let
+      // a bad number scale every step of the night.
+      final s = session(
+        calibration: StepCalibration(
+          weinbergK: 0.90,
+          gainSigma: 0.04,
+          distanceM: 40,
+          measuredAt: DateTime(2026, 8, 2),
+        ),
+      );
+
+      expect(s.isCalibrated, isFalse);
+      expect(
+        s.engineConfig().pdr.stepLength.weinbergK,
+        const StepLengthConfig().weinbergK,
+      );
+    });
+
+    test('an uncalibrated session keeps the wide uncalibrated band', () {
+      const defaults = StepLengthConfig();
+      final config = session().engineConfig();
+      expect(config.pdr.stepLength.weinbergK, defaults.weinbergK);
+      expect(config.pdr.stepLength.gainSigma, defaults.gainSigma);
+    });
+  });
+
+  group('SessionStore', () {
+    test('returns null when nothing has been paired', () async {
+      expect(await store.load(), isNull);
+    });
+
+    test('saves and loads', () async {
+      final original = session();
+      await store.save(original);
+
+      final loaded = await store.load(now: DateTime(2026, 8, 2, 22));
+
+      expect(loaded, isNotNull);
+      expect(loaded!.key.bytes, original.key.bytes);
+      expect(loaded.peerName, 'Arnav');
+    });
+
+    test('deletes an expired session rather than returning it', () async {
+      await store.save(session(pairedAt: DateTime(2026, 8, 2, 21)));
+
+      final loaded = await store.load(now: DateTime(2026, 8, 4));
+
+      expect(loaded, isNull);
+      // Gone from disk, not merely filtered out of the answer: expiry has to
+      // happen even on a launch where nothing else asks.
+      expect(File('${temp.path}${Platform.pathSeparator}${SessionStore.fileName}')
+          .existsSync(), isFalse);
+    });
+
+    test('discards a corrupt file instead of failing forever', () async {
+      File('${temp.path}${Platform.pathSeparator}${SessionStore.fileName}')
+          .writeAsStringSync('{not json');
+
+      expect(await store.load(), isNull);
+      expect(await store.load(), isNull);
+    });
+
+    test('clear removes the key from the file before deleting it', () async {
+      final original = session();
+      await store.save(original);
+      final file =
+          File('${temp.path}${Platform.pathSeparator}${SessionStore.fileName}');
+      expect(file.readAsStringSync(), contains(original.key.toBase64()));
+
+      await store.clear();
+
+      expect(file.existsSync(), isFalse);
+      expect(await store.load(), isNull);
+    });
+
+    test('clear on an empty store is not an error', () async {
+      await store.clear();
+      expect(await store.load(), isNull);
+    });
+
+    test('a saved calibration survives a reload', () async {
+      await store.save(session(
+        calibration: StepCalibration(
+          weinbergK: 0.61,
+          gainSigma: 0.04,
+          distanceM: 400,
+          measuredAt: DateTime(2026, 8, 2, 20),
+        ),
+      ));
+
+      final loaded = await store.load(now: DateTime(2026, 8, 2, 22));
+
+      expect(loaded!.isCalibrated, isTrue);
+      expect(loaded.engineConfig().pdr.stepLength.weinbergK, closeTo(0.61, 1e-9));
+    });
+  });
+}

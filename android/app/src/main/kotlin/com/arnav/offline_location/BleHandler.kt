@@ -1,0 +1,629 @@
+package com.arnav.offline_location
+
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothGattServer
+import android.bluetooth.BluetoothGattServerCallback
+import android.bluetooth.BluetoothGattService
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.AdvertiseCallback
+import android.bluetooth.le.AdvertiseData
+import android.bluetooth.le.AdvertiseSettings
+import android.bluetooth.le.BluetoothLeAdvertiser
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelUuid
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import java.util.UUID
+
+/**
+ * Dual-role BLE for the paired-phone link.
+ *
+ * ## Why both roles at once
+ *
+ * Neither phone can know which of the two will spot the other first, so both
+ * advertise *and* scan. Once they have seen each other the Dart side elects
+ * exactly one to dial — see `LinkManager` — and this handler simply does as it
+ * is told. **All policy lives in Dart**: when to retry, who dials, how often to
+ * send. Nothing here decides anything, which is what makes the interesting half
+ * testable on a laptop.
+ *
+ * ## Timestamps
+ *
+ * Every event is stamped with [SystemClock.elapsedRealtimeNanos], the same clock
+ * base as `SensorEvent.timestamp`. That is what lets BLE events and sensor
+ * samples share one ordered timeline in the `.olog` and replay identically.
+ * Stamping in Dart instead would fold platform-channel latency into the log.
+ *
+ * ## Advertisement budget
+ *
+ * A legacy advertisement is 31 bytes. A 128-bit service UUID costs 18 of them
+ * once headers are counted, and the 6-byte ephemeral ID as service data costs a
+ * further 24 — which does not fit. So the UUID goes in the advertisement (where
+ * it drives scan filtering) and the ephemeral ID goes in the **scan response**,
+ * which has its own 31 bytes. The device name is suppressed: it would overflow
+ * the budget and leak a stable identity, which is the one thing the rotating ID
+ * exists to avoid.
+ */
+class BleHandler(private val context: Context) : EventChannel.StreamHandler {
+
+    companion object {
+        const val METHOD_CHANNEL = "offline_location/ble"
+        const val EVENT_CHANNEL = "offline_location/ble/events"
+
+        /** Shared verbatim with `BleChannels` in Dart. */
+        val SERVICE_UUID: UUID = UUID.fromString("8f2a1b40-6d3e-4c58-9a71-2e5b0c7d9f13")
+        val PACKET_UUID: UUID = UUID.fromString("8f2a1b41-6d3e-4c58-9a71-2e5b0c7d9f13")
+
+        /** Standard Client Characteristic Configuration descriptor. */
+        val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        private const val NANOS_PER_MICRO = 1000L
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private var sink: EventChannel.EventSink? = null
+
+    private val manager: BluetoothManager? =
+        context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+    private val adapter: BluetoothAdapter? get() = manager?.adapter
+
+    private var advertiser: BluetoothLeAdvertiser? = null
+    private var gattServer: BluetoothGattServer? = null
+    private var serverCharacteristic: BluetoothGattCharacteristic? = null
+
+    /** The central we are connected to, when acting as peripheral. */
+    private var connectedCentral: BluetoothDevice? = null
+
+    /** The link we opened, when acting as central. */
+    private var gatt: BluetoothGatt? = null
+    private var clientCharacteristic: BluetoothGattCharacteristic? = null
+
+    private var scanning = false
+    private var advertising = false
+
+    // --- Flutter plumbing -----------------------------------------------------
+
+    override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+        sink = events
+    }
+
+    override fun onCancel(arguments: Any?) {
+        sink = null
+    }
+
+    fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        try {
+            when (call.method) {
+                "availability" -> result.success(availability())
+                "startAdvertising" -> {
+                    startAdvertising(call.argument<ByteArray>("id") ?: ByteArray(0))
+                    result.success(null)
+                }
+                "stopAdvertising" -> { stopAdvertising(); result.success(null) }
+                "startScanning" -> { startScanning(); result.success(null) }
+                "stopScanning" -> { stopScanning(); result.success(null) }
+                "connect" -> {
+                    connect(call.argument<String>("device"))
+                    result.success(null)
+                }
+                "disconnect" -> { disconnect(); result.success(null) }
+                "send" -> {
+                    send(call.argument<ByteArray>("packet") ?: ByteArray(0))
+                    result.success(null)
+                }
+                "requestRssi" -> { requestRssi(); result.success(null) }
+                "dispose" -> { stop(); result.success(null) }
+                else -> result.notImplemented()
+            }
+        } catch (e: SecurityException) {
+            // Permission revoked mid-session. Reported rather than crashed:
+            // the user can grant it and carry on without losing the recording.
+            result.error("permission", e.message, null)
+        }
+    }
+
+    private fun now(): Long = SystemClock.elapsedRealtimeNanos() / NANOS_PER_MICRO
+
+    private fun emit(event: Map<String, Any?>) {
+        main.post { sink?.success(event) }
+    }
+
+    private fun emitPhase(phase: String, mtu: Int? = null, role: String? = null) =
+        emit(mapOf("t" to now(), "e" to "phase", "phase" to phase, "mtu" to mtu, "role" to role))
+
+    private fun emitError(code: String, message: String, fatal: Boolean = false) =
+        emit(mapOf("t" to now(), "e" to "error", "code" to code,
+            "message" to message, "fatal" to fatal))
+
+    // --- Availability ---------------------------------------------------------
+
+    private fun availability(): Map<String, Any?> {
+        val adapter = this.adapter
+        return when {
+            manager == null || adapter == null -> unavailable("unsupported")
+            !adapter.isEnabled -> unavailable("adapterOff")
+            !hasPermissions() -> unavailable("permissionDenied")
+            else -> mapOf(
+                "ready" to true,
+                // Genuinely absent on some devices. A pair where neither can
+                // advertise never connects, and the user deserves to be told
+                // that rather than watching a spinner all night.
+                "canAdvertise" to adapter.isMultipleAdvertisementSupported,
+                "reason" to null,
+            )
+        }
+    }
+
+    private fun unavailable(reason: String) =
+        mapOf("ready" to false, "canAdvertise" to false, "reason" to reason)
+
+    private fun hasPermissions(): Boolean {
+        val needed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            listOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            )
+        } else {
+            // Pre-12, a BLE scan is gated behind location permission.
+            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        return needed.all {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    // --- Peripheral role ------------------------------------------------------
+
+    private fun startAdvertising(id: ByteArray) {
+        if (advertising) stopAdvertising()
+        val adapter = this.adapter ?: return
+        openGattServer()
+
+        val settings = AdvertiseSettings.Builder()
+            // Discovery latency is what the user experiences as "it isn't
+            // working". Battery is reclaimed in Phase 6 by duty cycling, not by
+            // advertising slowly now.
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setConnectable(true)
+            .setTimeout(0)
+            .build()
+
+        val advertisement = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .setIncludeTxPowerLevel(false)
+            .addServiceUuid(ParcelUuid(SERVICE_UUID))
+            .build()
+
+        // The ephemeral ID rides in the scan response because the 128-bit UUID
+        // has already consumed most of the advertisement's 31 bytes.
+        val scanResponse = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceData(ParcelUuid(SERVICE_UUID), id)
+            .build()
+
+        advertiser = adapter.bluetoothLeAdvertiser
+        if (advertiser == null) {
+            emitError("no-advertiser", "This device cannot advertise", fatal = true)
+            return
+        }
+        advertiser?.startAdvertising(settings, advertisement, scanResponse, advertiseCallback)
+    }
+
+    private val advertiseCallback = object : AdvertiseCallback() {
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+            advertising = true
+            emitPhase("advertising")
+        }
+
+        override fun onStartFailure(errorCode: Int) {
+            advertising = false
+            // DATA_TOO_LARGE is the one that bites: it means the advertisement
+            // budget was miscalculated, and it fails silently at runtime rather
+            // than at build time.
+            val reason = when (errorCode) {
+                ADVERTISE_FAILED_DATA_TOO_LARGE -> "advertisement payload too large"
+                ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> "advertising unsupported"
+                ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "too many advertisers"
+                ADVERTISE_FAILED_ALREADY_STARTED -> "already advertising"
+                else -> "advertise error $errorCode"
+            }
+            emitError("advertise-failed", reason,
+                fatal = errorCode == ADVERTISE_FAILED_FEATURE_UNSUPPORTED)
+        }
+    }
+
+    private fun stopAdvertising() {
+        if (advertising) {
+            try { advertiser?.stopAdvertising(advertiseCallback) } catch (_: SecurityException) {}
+        }
+        advertising = false
+    }
+
+    private fun openGattServer() {
+        if (gattServer != null) return
+        val server = manager?.openGattServer(context, serverCallback) ?: return
+
+        val characteristic = BluetoothGattCharacteristic(
+            PACKET_UUID,
+            BluetoothGattCharacteristic.PROPERTY_NOTIFY or
+                BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE,
+            BluetoothGattCharacteristic.PERMISSION_WRITE,
+        )
+        // Write-without-response and notify, both unacknowledged. Reliability is
+        // handled a layer up by the packet sequence number: at 2 Hz, resending
+        // is cheaper and simpler than acknowledging, and a stale packet is
+        // worth less than the next fresh one anyway.
+        characteristic.addDescriptor(
+            BluetoothGattDescriptor(
+                CCCD_UUID,
+                BluetoothGattDescriptor.PERMISSION_READ or
+                    BluetoothGattDescriptor.PERMISSION_WRITE,
+            )
+        )
+
+        val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+        service.addCharacteristic(characteristic)
+        server.addService(service)
+
+        gattServer = server
+        serverCharacteristic = characteristic
+    }
+
+    private val serverCallback = object : BluetoothGattServerCallback() {
+        /**
+         * Deliberately does **not** report a link.
+         *
+         * Opening a GATT server immediately reports every device already
+         * connected to this phone for any reason — a watch, earbuds — as
+         * "connected" to the new server, in the same millisecond as
+         * `addService`. Treating that as the peer makes the app believe it has
+         * a link to a stranger's headphones, stop scanning, and send state
+         * packets into a characteristic nobody is reading. Observed on an A55
+         * with a paired device present.
+         *
+         * The only trustworthy signal that the peer is really there is that it
+         * subscribed to our characteristic — see [onDescriptorWriteRequest].
+         * This matches what CoreBluetooth reports on iOS, where `didSubscribeTo`
+         * is the equivalent moment.
+         */
+        override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_DISCONNECTED &&
+                device?.address == connectedCentral?.address
+            ) {
+                connectedCentral = null
+                emitPhase("disconnected")
+            }
+        }
+
+        override fun onCharacteristicWriteRequest(
+            device: BluetoothDevice?,
+            requestId: Int,
+            characteristic: BluetoothGattCharacteristic?,
+            preparedWrite: Boolean,
+            responseNeeded: Boolean,
+            offset: Int,
+            value: ByteArray?,
+        ) {
+            if (characteristic?.uuid == PACKET_UUID && value != null) {
+                emit(mapOf("t" to now(), "e" to "packet", "data" to value))
+            }
+            if (responseNeeded) {
+                try {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
+                } catch (_: SecurityException) {}
+            }
+        }
+
+        /**
+         * A CCCD write enabling notifications is the peer identifying itself:
+         * only a device running this app knows to subscribe to this
+         * characteristic. That, not mere connection, is what promotes the link
+         * to ready.
+         */
+        override fun onDescriptorWriteRequest(
+            device: BluetoothDevice?,
+            requestId: Int,
+            descriptor: BluetoothGattDescriptor?,
+            preparedWrite: Boolean,
+            responseNeeded: Boolean,
+            offset: Int,
+            value: ByteArray?,
+        ) {
+            if (descriptor?.uuid == CCCD_UUID && device != null) {
+                val enabling = value != null &&
+                    value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                if (enabling) {
+                    connectedCentral = device
+                    emitPhase("ready", role = "peripheral")
+                } else if (device.address == connectedCentral?.address) {
+                    connectedCentral = null
+                    emitPhase("disconnected")
+                }
+            }
+            if (responseNeeded) {
+                try {
+                    gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, null)
+                } catch (_: SecurityException) {}
+            }
+        }
+    }
+
+    // --- Central role ---------------------------------------------------------
+
+    private fun startScanning() {
+        if (scanning) return
+        val scanner = adapter?.bluetoothLeScanner ?: return
+
+        val filter = ScanFilter.Builder()
+            .setServiceUuid(ParcelUuid(SERVICE_UUID))
+            .build()
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            // Report every sighting, not just the first. The Dart side needs a
+            // fresh sighting to retry against after the peer walks back into
+            // range, and CALLBACK_TYPE_FIRST_MATCH would deliver exactly one.
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .build()
+
+        scanner.startScan(listOf(filter), settings, scanCallback)
+        scanning = true
+        emitPhase("scanning")
+    }
+
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult?) {
+            val device = result?.device ?: return
+            // Present only once the scan response has been read, which is why
+            // the ID lives there rather than in the advertisement itself.
+            val id = result.scanRecord
+                ?.getServiceData(ParcelUuid(SERVICE_UUID)) ?: ByteArray(0)
+            emit(
+                mapOf(
+                    "t" to now(), "e" to "discovered",
+                    "device" to device.address,
+                    "id" to id,
+                    "rssi" to result.rssi,
+                )
+            )
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            scanning = false
+            emitError("scan-failed", "scan error $errorCode")
+        }
+    }
+
+    private fun stopScanning() {
+        if (!scanning) return
+        try { adapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: SecurityException) {}
+        scanning = false
+    }
+
+    private fun connect(address: String?) {
+        if (address == null) return
+        val device = adapter?.getRemoteDevice(address) ?: return
+        // Scanning while connecting measurably slows the connection on several
+        // Android stacks, and we already know where the peer is.
+        stopScanning()
+        gatt?.close()
+        emitPhase("connecting")
+        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt?, status: Int, newState: Int) {
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> {
+                    // Ask for the bigger MTU before discovering services. The
+                    // packet fits in the default 23-byte MTU by design, so this
+                    // is an optimisation and never a precondition.
+                    try { g?.requestMtu(185) } catch (_: SecurityException) {}
+                }
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    clientCharacteristic = null
+                    g?.close()
+                    if (gatt === g) gatt = null
+                    emitPhase("disconnected")
+                }
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt?, mtu: Int, status: Int) {
+            try { g?.discoverServices() } catch (_: SecurityException) {}
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt?, status: Int) {
+            val characteristic = g?.getService(SERVICE_UUID)?.getCharacteristic(PACKET_UUID)
+            if (characteristic == null) {
+                emitError("no-service", "Peer does not expose the link service")
+                try { g?.disconnect() } catch (_: SecurityException) {}
+                return
+            }
+            clientCharacteristic = characteristic
+            try {
+                g.setCharacteristicNotification(characteristic, true)
+                // Enabling notification locally is not enough — the CCCD write
+                // is what actually tells the peer to start sending. Missing it
+                // yields a link that connects perfectly and never delivers a
+                // single packet.
+                characteristic.getDescriptor(CCCD_UUID)?.let { descriptor ->
+                    writeDescriptorCompat(g, descriptor,
+                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                }
+            } catch (_: SecurityException) {}
+            emitPhase("ready", mtu = g.let { 185 }, role = "central")
+        }
+
+        // API 33+ delivers the value explicitly. Non-null parameters here are
+        // not cosmetic — this overload is @NonNull-annotated, and a nullable
+        // signature silently overrides nothing at all.
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+        ) {
+            if (characteristic.uuid == PACKET_UUID) {
+                emit(mapOf("t" to now(), "e" to "packet", "data" to value))
+            }
+        }
+
+        // Pre-33 the framework calls this one instead and leaves the bytes on
+        // the characteristic. Both are needed: minSdk is 24, and dropping this
+        // overload loses every inbound packet on Android 12 and below while the
+        // link still connects perfectly — the peer would simply never move.
+        @Deprecated("Superseded by the three-argument overload on API 33+")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt?,
+            characteristic: BluetoothGattCharacteristic?,
+        ) {
+            if (characteristic?.uuid == PACKET_UUID) {
+                val value = characteristic.value ?: return
+                emit(mapOf("t" to now(), "e" to "packet", "data" to value))
+            }
+        }
+
+        override fun onReadRemoteRssi(g: BluetoothGatt?, rssi: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                emit(mapOf("t" to now(), "e" to "rssi", "rssi" to rssi))
+            }
+        }
+    }
+
+    private fun disconnect() {
+        try { gatt?.disconnect() } catch (_: SecurityException) {}
+        gatt?.close()
+        gatt = null
+        clientCharacteristic = null
+        connectedCentral = null
+    }
+
+    // --- Sending --------------------------------------------------------------
+
+    /**
+     * Sends one packet down whichever half of the link we actually hold.
+     *
+     * A device is central *or* peripheral for a given pair, never both, so
+     * exactly one of these branches is live.
+     */
+    private fun send(packet: ByteArray) {
+        val characteristic = clientCharacteristic
+        val g = gatt
+        if (characteristic != null && g != null) {
+            writeCharacteristicCompat(g, characteristic, packet)
+            return
+        }
+
+        val central = connectedCentral
+        val serverCharacteristic = this.serverCharacteristic
+        if (central != null && serverCharacteristic != null) {
+            notifyCompat(central, serverCharacteristic, packet)
+        }
+    }
+
+    private fun requestRssi() {
+        try { gatt?.readRemoteRssi() } catch (_: SecurityException) {}
+    }
+
+    // --- API-level shims ------------------------------------------------------
+    //
+    // Android 13 replaced the "set the value on the object, then call write"
+    // pattern with explicit value arguments. Both forms are kept because the
+    // A55 runs 14 while the minSdk is far lower, and the old path is not merely
+    // deprecated — on 13+ it is ignored.
+
+    private fun writeCharacteristicCompat(
+        g: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        value: ByteArray,
+    ) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeCharacteristic(
+                    characteristic, value,
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE,
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                run {
+                    characteristic.writeType =
+                        BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    characteristic.value = value
+                    g.writeCharacteristic(characteristic)
+                }
+            }
+        } catch (_: SecurityException) {}
+    }
+
+    private fun writeDescriptorCompat(
+        g: BluetoothGatt,
+        descriptor: BluetoothGattDescriptor,
+        value: ByteArray,
+    ) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                g.writeDescriptor(descriptor, value)
+            } else {
+                @Suppress("DEPRECATION")
+                run {
+                    descriptor.value = value
+                    g.writeDescriptor(descriptor)
+                }
+            }
+        } catch (_: SecurityException) {}
+    }
+
+    private fun notifyCompat(
+        device: BluetoothDevice,
+        characteristic: BluetoothGattCharacteristic,
+        value: ByteArray,
+    ) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gattServer?.notifyCharacteristicChanged(device, characteristic, false, value)
+            } else {
+                @Suppress("DEPRECATION")
+                run {
+                    characteristic.value = value
+                    gattServer?.notifyCharacteristicChanged(device, characteristic, false)
+                }
+            }
+        } catch (_: SecurityException) {}
+    }
+
+    // --- Teardown -------------------------------------------------------------
+
+    /**
+     * Releases the radio. Called from [MainActivity.onDestroy] as well as from
+     * Dart: an advertiser or scanner left running outlives the Dart side and
+     * keeps the radio — and its battery drain — alive after the app is gone.
+     */
+    fun stop() {
+        stopScanning()
+        stopAdvertising()
+        disconnect()
+        try { gattServer?.close() } catch (_: SecurityException) {}
+        gattServer = null
+        serverCharacteristic = null
+    }
+}

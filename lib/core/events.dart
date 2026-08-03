@@ -1,0 +1,336 @@
+import 'model.dart';
+import 'types.dart';
+
+/// Everything that can happen, as one timestamped union.
+///
+/// The entire estimation core is a pure function of a stream of these. Sensor
+/// samples, BLE packets, UWB fixes and user taps all arrive the same way, which
+/// is what makes a recorded night replayable on a laptop through the identical
+/// code path that ran on the phone.
+///
+/// Two rules keep that property true, and breaking either one silently destroys
+/// the ability to reproduce a bug:
+///   1. [t] comes from the hardware sensor clock, never `DateTime.now()`.
+///   2. Nothing downstream of the engine may consult a clock of its own.
+sealed class Event {
+  /// Microseconds on the device's monotonic sensor clock.
+  final Micros t;
+
+  const Event(this.t);
+
+  /// Short stable tag used as the log discriminator. Changing one of these
+  /// invalidates existing fixture logs, so treat them as a wire format.
+  String get kind;
+
+  Map<String, dynamic> toJson();
+
+  static Event fromJson(Map<String, dynamic> j) {
+    final t = j['t'] as Micros;
+    return switch (j['e'] as String) {
+      ImuEvent.tag => ImuEvent.fromJson(t, j),
+      MagEvent.tag => MagEvent.fromJson(t, j),
+      BaroEvent.tag => BaroEvent.fromJson(t, j),
+      AttitudeEvent.tag => AttitudeEvent.fromJson(t, j),
+      GpsEvent.tag => GpsEvent.fromJson(t, j),
+      LinkEvent.tag => LinkEvent.fromJson(t, j),
+      PeerPacketEvent.tag => PeerPacketEvent.fromJson(t, j),
+      UwbEvent.tag => UwbEvent.fromJson(t, j),
+      UserActionEvent.tag => UserActionEvent.fromJson(t, j),
+      final unknown => throw FormatException('Unknown event kind "$unknown"'),
+    };
+  }
+}
+
+/// Accelerometer and gyroscope, delivered together at the same timestamp.
+///
+/// [accel] includes gravity (raw accelerometer, not linear acceleration) because
+/// step detection keys off the total magnitude, and gravity is also our vertical
+/// reference.
+///
+/// The convention is Android's: proper acceleration, so a device at rest reads
+/// +g along whichever axis points up. iOS reconstructs it as
+/// `-(gravity + userAcceleration) * 9.80665` — the sum is the raw reading, and
+/// the negation matters, since CoreMotion reports -1 g on z where Android
+/// reports +9.81 for the same phone lying face up on the same table.
+class ImuEvent extends Event {
+  static const tag = 'imu';
+
+  /// m/s^2, device body frame, gravity included.
+  final Vec3 accel;
+
+  /// rad/s, device body frame.
+  final Vec3 gyro;
+
+  const ImuEvent(super.t, {required this.accel, required this.gyro});
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() =>
+      {'t': t, 'e': tag, 'a': accel.toList(), 'g': gyro.toList()};
+
+  static ImuEvent fromJson(Micros t, Map<String, dynamic> j) => ImuEvent(
+        t,
+        accel: Vec3.fromList(j['a'] as List<dynamic>),
+        gyro: Vec3.fromList(j['g'] as List<dynamic>),
+      );
+}
+
+/// Raw magnetometer, in microtesla.
+///
+/// Deliberately uncalibrated where the platform offers a choice: we run our own
+/// anomaly gate rather than trusting the OS, because a venue full of speaker
+/// magnets and lighting rigs produces readings that are not merely noisy but
+/// confidently wrong, and the OS filter has no way to know that.
+class MagEvent extends Event {
+  static const tag = 'mag';
+
+  /// microtesla, device body frame, exactly as the sensor reported it —
+  /// including the device's own hard-iron offset where [bias] is non-null.
+  /// Consumers want `field - bias`; `HeadingTracker.correctedField` does it.
+  final Vec3 field;
+
+  /// Hard-iron bias estimate reported by the platform, if any. Android's
+  /// uncalibrated magnetometer supplies it; iOS does not, and there the raw
+  /// reading is already factory-corrected.
+  final Vec3? bias;
+
+  const MagEvent(super.t, {required this.field, this.bias});
+
+  /// Field strength, microtesla. Earth's is roughly 25-65 uT depending on
+  /// latitude; a reading far outside that means we are next to something
+  /// ferrous and the sample must be rejected.
+  double get magnitude => field.norm;
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() => {
+        't': t,
+        'e': tag,
+        'm': field.toList(),
+        if (bias != null) 'b': bias!.toList(),
+      };
+
+  static MagEvent fromJson(Micros t, Map<String, dynamic> j) => MagEvent(
+        t,
+        field: Vec3.fromList(j['m'] as List<dynamic>),
+        bias: j['b'] == null ? null : Vec3.fromList(j['b'] as List<dynamic>),
+      );
+}
+
+/// Barometric pressure, pascals. Absent on much of mid-range Android.
+///
+/// Only ever used as a *difference* between the two phones, which cancels the
+/// weather and needs no calibration. Roughly 12 Pa per metre of altitude.
+class BaroEvent extends Event {
+  static const tag = 'baro';
+
+  final double pressurePa;
+
+  const BaroEvent(super.t, {required this.pressurePa});
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() => {'t': t, 'e': tag, 'p': pressurePa};
+
+  static BaroEvent fromJson(Micros t, Map<String, dynamic> j) =>
+      BaroEvent(t, pressurePa: (j['p'] as num).toDouble());
+}
+
+/// Platform-fused device attitude in a gravity-aligned frame whose yaw origin is
+/// arbitrary and drifts slowly.
+///
+/// Sourced from Android `TYPE_GAME_ROTATION_VECTOR` and iOS
+/// `CMAttitudeReferenceFrameXArbitraryZVertical` — specifically the variants that
+/// exclude the magnetometer. Absolute yaw is recovered separately through our own
+/// gated correction pipeline.
+class AttitudeEvent extends Event {
+  static const tag = 'att';
+
+  final Quat attitude;
+
+  /// Platform's own accuracy estimate in radians, where available.
+  final double? accuracyRad;
+
+  const AttitudeEvent(super.t, {required this.attitude, this.accuracyRad});
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() => {
+        't': t,
+        'e': tag,
+        'q': attitude.toList(),
+        if (accuracyRad != null) 'acc': accuracyRad,
+      };
+
+  static AttitudeEvent fromJson(Micros t, Map<String, dynamic> j) => AttitudeEvent(
+        t,
+        attitude: Quat.fromList(j['q'] as List<dynamic>),
+        accuracyRad: (j['acc'] as num?)?.toDouble(),
+      );
+}
+
+/// GNSS fix. Only expected outdoors during the calibration walk, where it fixes
+/// the shared origin, solves each phone's heading offset against a common
+/// reference, and calibrates the user's step length against measured distance.
+class GpsEvent extends Event {
+  static const tag = 'gps';
+
+  final double latitude;
+  final double longitude;
+
+  /// Horizontal accuracy, metres.
+  final double accuracyM;
+
+  /// Course over ground, radians clockwise from true north. Null when stationary,
+  /// since course is meaningless below walking speed.
+  final double? courseRad;
+
+  final double? speedMps;
+
+  const GpsEvent(
+    super.t, {
+    required this.latitude,
+    required this.longitude,
+    required this.accuracyM,
+    this.courseRad,
+    this.speedMps,
+  });
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() => {
+        't': t,
+        'e': tag,
+        'lat': latitude,
+        'lon': longitude,
+        'acc': accuracyM,
+        if (courseRad != null) 'crs': courseRad,
+        if (speedMps != null) 'spd': speedMps,
+      };
+
+  static GpsEvent fromJson(Micros t, Map<String, dynamic> j) => GpsEvent(
+        t,
+        latitude: (j['lat'] as num).toDouble(),
+        longitude: (j['lon'] as num).toDouble(),
+        accuracyM: (j['acc'] as num).toDouble(),
+        courseRad: (j['crs'] as num?)?.toDouble(),
+        speedMps: (j['spd'] as num?)?.toDouble(),
+      );
+}
+
+/// BLE connection state change, plus RSSI samples while connected.
+///
+/// RSSI is never used as a distance metric — in a packed room it is worthless for
+/// that. It is used for exactly one thing: detecting "these two phones are within
+/// touching distance", which gates the automatic rendezvous reset. That is a
+/// question RSSI can actually answer.
+class LinkEvent extends Event {
+  static const tag = 'link';
+
+  final LinkState state;
+
+  /// dBm, when connected.
+  final int? rssi;
+
+  const LinkEvent(super.t, {required this.state, this.rssi});
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() =>
+      {'t': t, 'e': tag, 's': state.name, if (rssi != null) 'r': rssi};
+
+  static LinkEvent fromJson(Micros t, Map<String, dynamic> j) => LinkEvent(
+        t,
+        state: LinkState.values.byName(j['s'] as String),
+        rssi: j['r'] as int?,
+      );
+}
+
+/// A decoded state packet received from the paired phone.
+class PeerPacketEvent extends Event {
+  static const tag = 'peer';
+
+  final PeerState state;
+
+  const PeerPacketEvent(super.t, {required this.state});
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() => {'t': t, 'e': tag, 'st': state.toJson()};
+
+  static PeerPacketEvent fromJson(Micros t, Map<String, dynamic> j) =>
+      PeerPacketEvent(t, state: PeerState.fromJson(j['st'] as Map<String, dynamic>));
+}
+
+/// A UWB ranging fix: true time-of-flight distance, and bearing where available.
+///
+/// The bearing matters more than the distance in the long run. It observes the
+/// heading offset between the two phones' local frames, and that correction keeps
+/// paying off after UWB drops back out of range.
+class UwbEvent extends Event {
+  static const tag = 'uwb';
+
+  /// Metres.
+  final double distanceM;
+
+  /// Horizontal angle to the peer in our device frame, radians. Null often:
+  /// direction needs the devices roughly facing each other, so treat it as
+  /// intermittently available even on hardware that supports it.
+  final double? azimuthRad;
+
+  final double? elevationRad;
+
+  const UwbEvent(super.t, {required this.distanceM, this.azimuthRad, this.elevationRad});
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() => {
+        't': t,
+        'e': tag,
+        'd': distanceM,
+        if (azimuthRad != null) 'az': azimuthRad,
+        if (elevationRad != null) 'el': elevationRad,
+      };
+
+  static UwbEvent fromJson(Micros t, Map<String, dynamic> j) => UwbEvent(
+        t,
+        distanceM: (j['d'] as num).toDouble(),
+        azimuthRad: (j['az'] as num?)?.toDouble(),
+        elevationRad: (j['el'] as num?)?.toDouble(),
+      );
+}
+
+/// Something the user did. Recorded in the log so a replay reproduces the same
+/// corrections at the same moments as the live session.
+class UserActionEvent extends Event {
+  static const tag = 'user';
+
+  final UserAction action;
+
+  const UserActionEvent(super.t, {required this.action});
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() => {'t': t, 'e': tag, 'a': action.name};
+
+  static UserActionEvent fromJson(Micros t, Map<String, dynamic> j) =>
+      UserActionEvent(t, action: UserAction.values.byName(j['a'] as String));
+}

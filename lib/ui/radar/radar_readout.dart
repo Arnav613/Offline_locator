@@ -1,0 +1,131 @@
+import 'dart:math' as math;
+
+import '../../core/engine_state.dart';
+import '../../core/model.dart';
+import '../../core/types.dart';
+
+/// Everything the radar screen shows, derived from one [EngineState].
+///
+/// Pulled out of the widget on purpose. Every judgement on this screen is about
+/// when *not* to show something — when the arrow is not justified, when the
+/// distance is a memory rather than a measurement — and those are exactly the
+/// decisions that are hard to see in a widget tree and easy to get wrong in a
+/// way nobody notices until a user is standing in a club being pointed at a
+/// wall. As a plain value they can be asserted.
+class RadarReadout {
+  /// Where to point, relative to the way the phone is currently facing,
+  /// radians clockwise. Null when there is nothing to point at.
+  ///
+  /// Relative, not absolute, and that is what makes it drawable: the bearing to
+  /// the peer and our own heading are both in our own local frame, whose yaw
+  /// origin is arbitrary. Neither is a real-world direction; the difference
+  /// between them is. Nothing here needs to know where north is — which is
+  /// fortunate, because a club is precisely where the magnetometer stops being
+  /// able to say.
+  final double? relativeBearing;
+
+  /// Half-angle of the uncertainty wedge, radians.
+  final double coneHalfAngle;
+
+  final double? distanceM;
+
+  /// One-sigma on the distance, metres.
+  final double sigmaM;
+
+  /// The link is gone and these numbers are the last thing we knew.
+  final bool stale;
+
+  /// Whether to draw the arrow at all.
+  ///
+  /// False whenever pointing would be a claim the estimate does not support:
+  /// no peer position, our own heading not trustworthy, or a cone so wide it
+  /// has stopped being a direction. The first users to catch the app pointing
+  /// confidently at nothing are the last users it gets.
+  final bool pointing;
+
+  /// The sentence under the number. Never decoration — every branch of it is a
+  /// case where the arrow and the distance alone would mislead.
+  final String caption;
+
+  /// Peer's altitude relative to ours, metres, or null when either phone has no
+  /// barometer.
+  final double? relativeAltitudeM;
+
+  const RadarReadout({
+    required this.relativeBearing,
+    required this.coneHalfAngle,
+    required this.distanceM,
+    required this.sigmaM,
+    required this.stale,
+    required this.pointing,
+    required this.caption,
+    this.relativeAltitudeM,
+  });
+
+  /// Past this, the wedge covers so much of the room that calling it a
+  /// direction is a stretch. 60° either side of the arrow is a third of a turn.
+  static const double maxUsefulConeRad = math.pi / 3;
+
+  static RadarReadout from(EngineState state, {required String peerName}) {
+    final stale =
+        state.tier == RangingTier.stale || state.tier == RangingTier.lost;
+    final bearing = state.bearingRad;
+    final relative =
+        bearing == null ? null : wrapPi(bearing - state.selfHeading);
+    final cone = state.uncertaintyConeRad;
+
+    final pointing = relative != null &&
+        state.headingConfident &&
+        cone < maxUsefulConeRad;
+
+    return RadarReadout(
+      relativeBearing: relative,
+      coneHalfAngle: cone,
+      distanceM: state.distanceM,
+      sigmaM: state.relativeSigmaM,
+      stale: stale,
+      pointing: pointing,
+      caption: _caption(state, peerName, stale: stale, cone: cone),
+      relativeAltitudeM: state.relativeAltitudeM,
+    );
+  }
+
+  static String _caption(
+    EngineState state,
+    String name, {
+    required bool stale,
+    required double cone,
+  }) {
+    if (state.relativePosition == null) {
+      return state.linkState == LinkState.connected
+          ? 'Connected. Waiting for $name\'s first position.'
+          : 'Looking for $name…';
+    }
+    if (!state.headingConfident) {
+      // The relative estimate may be perfectly good; it is *our own* facing
+      // that is not, and the arrow is drawn relative to that. Walking is what
+      // fixes it, because direction of travel is observable from steps where
+      // absolute heading is not observable from anything indoors.
+      return 'Walk a few steps — this phone is not sure which way it is facing.';
+    }
+    if (stale) {
+      final age = state.peerAge;
+      return age == null
+          ? 'Out of range. This is the last thing we knew.'
+          : 'Out of range for ${formatAge(age)}. This is where $name was then.';
+    }
+    if (cone >= maxUsefulConeRad) {
+      return 'Roughly that far away, but the direction has gone vague. Meet up '
+          'to reset it.';
+    }
+    return 'Give or take ${state.relativeSigmaM.round()} m.';
+  }
+
+  /// Coarse on purpose. "2 min ago" is what the user needs; "127 s ago" is a
+  /// precision the underlying number does not have either.
+  static String formatAge(Duration d) {
+    if (d.inMinutes < 1) return '${d.inSeconds}s';
+    if (d.inHours < 1) return '${d.inMinutes} min';
+    return '${d.inHours}h';
+  }
+}
