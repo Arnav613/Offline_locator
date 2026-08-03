@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../platform/permissions.dart';
+import '../design/design.dart';
+import 'illustrations.dart';
 
 /// The first thing a new user sees: what the app does, and the two permissions
 /// it cannot work without.
@@ -12,6 +14,18 @@ import '../../platform/permissions.dart';
 /// On iOS a refusal can never be asked about again, so a prompt fired before
 /// the app has said what it is for is the one prompt that cannot be recovered
 /// from.
+///
+/// ## Why there are pages now
+///
+/// It used to be one screen: a title, a paragraph, two permission rows, a
+/// button. That put the hardest thing to believe about this app — that it works
+/// with no signal — in the third sentence of a block of text nobody reads
+/// before tapping Allow, and it made the permission request the first
+/// interaction rather than the last.
+///
+/// Three pages, then the ask. Each page makes one claim and draws it. By the
+/// time the prompt appears the user has been told what Bluetooth is for, which
+/// is the difference between a grant and a refusal that can never be undone.
 class OnboardingScreen extends StatefulWidget {
   /// Called once the permissions are in hand, or once the user has chosen to
   /// carry on without them.
@@ -25,8 +39,41 @@ class OnboardingScreen extends StatefulWidget {
 
 class _OnboardingScreenState extends State<OnboardingScreen>
     with WidgetsBindingObserver {
+  final PageController _pages = PageController();
+
   PermissionStatus _status = const PermissionStatus();
   bool _asking = false;
+  int _page = 0;
+
+  /// The explanatory pages, before the permission ask.
+  static const List<_Page> _intro = [
+    _Page(
+      art: OnboardingArt.peerToPeer,
+      title: 'No signal needed',
+      body: 'Two phones talk straight to each other over Bluetooth. There is '
+          'no server, no map and no data connection — nothing about where you '
+          'are ever leaves the pair of you, because there is nowhere for it to '
+          'go.',
+    ),
+    _Page(
+      art: OnboardingArt.deadReckoning,
+      title: 'It counts your steps',
+      body: 'Inside, where nothing can see satellites, each phone works out '
+          'where it has moved from its own motion sensors. That is why the '
+          'estimate gets vaguer the further you walk — and why the app always '
+          'tells you how vague it has got.',
+    ),
+    _Page(
+      art: OnboardingArt.rendezvous,
+      title: 'Meeting up resets it',
+      body: 'Whenever the two of you end up in the same place, tap "we are '
+          'together". That sets the drift back to zero. Walking a few steps '
+          'side by side afterwards lines up which way each phone thinks it is '
+          'facing.',
+    ),
+  ];
+
+  int get _pageCount => _intro.length + 1;
 
   @override
   void initState() {
@@ -37,6 +84,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
 
   @override
   void dispose() {
+    _pages.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -64,91 +112,240 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     if (status.ready) widget.onDone();
   }
 
+  void _next() {
+    _pages.nextPage(duration: Motion.moderate, curve: Motion.standard);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final status = _status;
+    final onLastPage = _page == _pageCount - 1;
 
     return Scaffold(
       body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(24),
+        child: Column(
           children: [
-            const SizedBox(height: 24),
-            Icon(Icons.explore_outlined,
-                size: 56, color: theme.colorScheme.primary),
-            const SizedBox(height: 24),
-            Text('Find each other inside',
-                style: theme.textTheme.headlineSmall),
-            const SizedBox(height: 12),
-            Text(
-              'Pair outside, then walk in. Each phone works out where it has '
-              'moved from its own motion sensors, and the two swap notes over '
-              'Bluetooth. It keeps working with no signal at all.',
-              style: theme.textTheme.bodyMedium?.copyWith(color: theme.hintColor),
-            ),
-            const SizedBox(height: 32),
-            _PermissionRow(
-              icon: Icons.bluetooth,
-              title: 'Bluetooth',
-              why: 'The only way the two phones reach each other once you are '
-                  'inside. Nothing identifying is broadcast.',
-              state: status.bluetooth,
-            ),
-            const SizedBox(height: 16),
-            _PermissionRow(
-              icon: Icons.my_location,
-              title: 'Location',
-              why: 'Used outside, before you go in, to work out your stride and '
-                  'agree which way is north. It is never uploaded — there is '
-                  'nowhere to upload it to.',
-              state: status.location,
-            ),
-            const SizedBox(height: 32),
-            if (status.ready)
-              FilledButton(
-                onPressed: widget.onDone,
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 12),
-                  child: Text('Continue'),
-                ),
-              )
-            else if (status.canRequest)
-              FilledButton(
-                onPressed: _asking ? null : _request,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Text(_asking ? 'Waiting…' : 'Allow and continue'),
-                ),
-              )
-            else ...[
-              Text(
-                'These were turned down, and this phone will not ask again. '
-                'They can be switched on in Settings.',
-                style: theme.textTheme.bodySmall
-                    ?.copyWith(color: theme.colorScheme.error),
-              ),
-              const SizedBox(height: 12),
-              FilledButton(
-                onPressed: Permissions.openSettings,
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 12),
-                  child: Text('Open Settings'),
+            Align(
+              alignment: Alignment.centerRight,
+              child: AnimatedOpacity(
+                duration: Motion.quick,
+                opacity: onLastPage ? 0 : 1,
+                child: TextButton(
+                  // Skips to the permission page, never past it. There is
+                  // nothing worth skipping *to* on the other side of the ask —
+                  // the app does not function without it — so this is a
+                  // shortcut through the explanation and not an escape.
+                  onPressed: onLastPage
+                      ? null
+                      : () => _pages.animateToPage(
+                            _pageCount - 1,
+                            duration: Motion.moderate,
+                            curve: Motion.standard,
+                          ),
+                  child: const Text('Skip'),
                 ),
               ),
-              const SizedBox(height: 8),
-              // Deliberately available. Without Bluetooth there is no peer, but
-              // the estimator still runs and still records, and locking the
-              // user out of their own app over a permission they can grant
-              // later is worse than letting them look around.
-              TextButton(
-                onPressed: widget.onDone,
-                child: const Text('Carry on without them'),
+            ),
+            Expanded(
+              child: PageView.builder(
+                controller: _pages,
+                itemCount: _pageCount,
+                onPageChanged: (i) => setState(() => _page = i),
+                itemBuilder: (context, i) => i < _intro.length
+                    ? _IntroPage(page: _intro[i])
+                    // The action lives in the persistent footer below rather
+                    // than on the page, so the button does not move when the
+                    // permission state changes the page's height.
+                    : _PermissionsPage(status: _status),
               ),
-            ],
+            ),
+            _Dots(count: _pageCount, active: _page),
+            const SizedBox(height: Spacing.md),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(
+                  Spacing.lg, 0, Spacing.lg, Spacing.lg),
+              child: onLastPage
+                  ? _PermissionAction(
+                      status: _status,
+                      asking: _asking,
+                      onRequest: _request,
+                      onDone: widget.onDone,
+                    )
+                  : FilledButton(
+                      onPressed: _next,
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size.fromHeight(52),
+                      ),
+                      child: const Text('Next'),
+                    ),
+            ),
           ],
         ),
       ),
+    );
+  }
+}
+
+class _Page {
+  final OnboardingArt art;
+  final String title;
+  final String body;
+
+  const _Page({required this.art, required this.title, required this.body});
+}
+
+class _IntroPage extends StatelessWidget {
+  final _Page page;
+
+  const _IntroPage({required this.page});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: Spacing.xl),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          OnboardingIllustration(art: page.art, size: 220),
+          const SizedBox(height: Spacing.xl),
+          Text(
+            page.title,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.headlineMedium,
+          ),
+          const SizedBox(height: Spacing.sm),
+          Text(
+            page.body,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium
+                ?.copyWith(color: context.mutedColor),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The ask, with each permission's reason next to it.
+class _PermissionsPage extends StatelessWidget {
+  final PermissionStatus status;
+
+  const _PermissionsPage({required this.status});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ListView(
+      padding: const EdgeInsets.symmetric(horizontal: Spacing.lg),
+      children: [
+        const SizedBox(height: Spacing.md),
+        Text(
+          'Two things to allow',
+          textAlign: TextAlign.center,
+          style: theme.textTheme.headlineMedium,
+        ),
+        const SizedBox(height: Spacing.xs),
+        Text(
+          'Both fail quietly if you refuse them — the app would simply look '
+          'like it never finds anyone. So: what they are for.',
+          textAlign: TextAlign.center,
+          style:
+              theme.textTheme.bodyMedium?.copyWith(color: context.mutedColor),
+        ),
+        const SizedBox(height: Spacing.lg),
+        AppCard(
+          child: _PermissionRow(
+            icon: Icons.bluetooth,
+            title: 'Bluetooth',
+            why: 'The only way the two phones reach each other once you are '
+                'inside. Nothing identifying is broadcast.',
+            state: status.bluetooth,
+          ),
+        ),
+        const CardGap(),
+        AppCard(
+          child: _PermissionRow(
+            icon: Icons.my_location,
+            title: 'Location',
+            why: 'Used outside, before you go in, to work out your stride. '
+                'Android also requires it to scan for Bluetooth at all. It is '
+                'never uploaded — there is nowhere to upload it to.',
+            state: status.location,
+          ),
+        ),
+        if (status.needsSettings) ...[
+          const CardGap(),
+          AppCard(
+            accent: theme.colorScheme.error,
+            child: Row(
+              children: [
+                Icon(Icons.block, size: 20, color: theme.colorScheme.error),
+                const SizedBox(width: Spacing.sm),
+                Expanded(
+                  child: Text(
+                    'These were turned down, and this phone will not ask '
+                    'again. They can be switched on in Settings.',
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: Spacing.md),
+      ],
+    );
+  }
+}
+
+/// The button under the permission page, which is a different button in each of
+/// the three states the permissions can be in.
+class _PermissionAction extends StatelessWidget {
+  final PermissionStatus status;
+  final bool asking;
+  final VoidCallback onRequest;
+  final VoidCallback onDone;
+
+  const _PermissionAction({
+    required this.status,
+    required this.asking,
+    required this.onRequest,
+    required this.onDone,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (status.ready) {
+      return FilledButton(
+        onPressed: onDone,
+        style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+        child: const Text('Continue'),
+      );
+    }
+    if (status.canRequest) {
+      return FilledButton(
+        onPressed: asking ? null : onRequest,
+        style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+        child: Text(asking ? 'Waiting…' : 'Allow and continue'),
+      );
+    }
+    return Column(
+      children: [
+        FilledButton(
+          onPressed: Permissions.openSettings,
+          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+          child: const Text('Open Settings'),
+        ),
+        const SizedBox(height: Spacing.xs),
+        // Deliberately available. Without Bluetooth there is no peer, but the
+        // estimator still runs and still records, and locking the user out of
+        // their own app over a permission they can grant later is worse than
+        // letting them look around.
+        TextButton(
+          onPressed: onDone,
+          child: const Text('Carry on without them'),
+        ),
+      ],
     );
   }
 }
@@ -169,19 +366,30 @@ class _PermissionRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final (badge, color) = switch (state) {
-      PermissionState.granted => ('on', Colors.greenAccent),
-      PermissionState.blocked => ('blocked', theme.colorScheme.error),
-      PermissionState.denied => ('off', theme.colorScheme.error),
-      PermissionState.unavailable => ('not on this phone', theme.hintColor),
-      _ => (null, theme.hintColor),
+    // Colours now come from the theme extension rather than from
+    // Colors.greenAccent, which was invisible against a light surface.
+    final (badge, health) = switch (state) {
+      PermissionState.granted => ('Allowed', HealthStatus.ok),
+      PermissionState.blocked => ('Blocked', HealthStatus.dead),
+      PermissionState.denied => ('Not allowed', HealthStatus.degraded),
+      PermissionState.unavailable =>
+        ('Not on this phone', HealthStatus.unsupported),
+      _ => (null, HealthStatus.unknown),
     };
 
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(icon, color: theme.colorScheme.primary),
-        const SizedBox(width: 16),
+        Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: theme.colorScheme.primary.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(Radii.sm),
+          ),
+          child: Icon(icon, size: 20, color: theme.colorScheme.primary),
+        ),
+        const SizedBox(width: Spacing.sm),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -190,19 +398,61 @@ class _PermissionRow extends StatelessWidget {
                 children: [
                   Text(title, style: theme.textTheme.titleSmall),
                   if (badge != null) ...[
-                    const SizedBox(width: 8),
-                    Text(badge,
-                        style: theme.textTheme.labelSmall?.copyWith(color: color)),
+                    const SizedBox(width: Spacing.xs),
+                    StatusDot(status: health, size: 8),
+                    const SizedBox(width: Spacing.xxs),
+                    Text(
+                      badge,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: health.resolve(context),
+                        letterSpacing: 0,
+                      ),
+                    ),
                   ],
                 ],
               ),
-              const SizedBox(height: 4),
-              Text(why,
-                  style: theme.textTheme.bodySmall
-                      ?.copyWith(color: theme.hintColor)),
+              const SizedBox(height: Spacing.xxs),
+              Text(
+                why,
+                style: theme.textTheme.bodySmall
+                    ?.copyWith(color: context.mutedColor),
+              ),
             ],
           ),
         ),
+      ],
+    );
+  }
+}
+
+/// Page indicator. The active dot is a stadium rather than a bigger circle, so
+/// position is readable at a glance without counting.
+class _Dots extends StatelessWidget {
+  final int count;
+  final int active;
+
+  const _Dots({required this.count, required this.active});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        for (var i = 0; i < count; i++)
+          AnimatedContainer(
+            duration: Motion.quick,
+            curve: Motion.standard,
+            margin: const EdgeInsets.symmetric(horizontal: 3),
+            width: i == active ? 20 : 7,
+            height: 7,
+            decoration: BoxDecoration(
+              color: i == active
+                  ? theme.colorScheme.primary
+                  : theme.colorScheme.outlineVariant,
+              borderRadius: Radii.pillRadius,
+            ),
+          ),
       ],
     );
   }

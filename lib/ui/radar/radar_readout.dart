@@ -73,6 +73,35 @@ class RadarReadout {
     this.together = false,
   });
 
+  /// The same readout with the two continuously-varying values replaced by
+  /// smoothed ones for drawing.
+  ///
+  /// Exists so the radar can animate between snapshots without any judgement
+  /// being made against an interpolated value. Every decision on this class —
+  /// [pointing], [together], [caption] — is computed by [from] against the real
+  /// estimate first, and this only swaps in what the painter positions things
+  /// with afterwards. Doing it the other way round would mean the app could
+  /// decide to draw an arrow based on a number the estimator never produced.
+  ///
+  /// Both arguments overwrite unconditionally, including with null, which is
+  /// why this is not a general `copyWith`: "there is no bearing" has to be
+  /// expressible, and a `??` would silently keep the old one.
+  RadarReadout withDisplayValues({
+    required double? relativeBearing,
+    required double? distanceM,
+  }) =>
+      RadarReadout(
+        relativeBearing: relativeBearing,
+        coneHalfAngle: coneHalfAngle,
+        distanceM: distanceM,
+        sigmaM: sigmaM,
+        stale: stale,
+        pointing: pointing,
+        caption: caption,
+        relativeAltitudeM: relativeAltitudeM,
+        together: together,
+      );
+
   /// Separation below which the pair have arrived rather than being 1 m apart.
   ///
   /// Matches [FusionConfig.rendezvousSigmaM]: that is the sigma a rendezvous

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/types.dart';
 import '../../session/track.dart';
+import '../design/design.dart';
 
 /// The estimated trajectory, drawn live.
 ///
@@ -89,6 +90,29 @@ class _TrackViewState extends State<TrackView> {
   /// phone mid-walk to see whether the last few metres went the way you did.
   bool _follow = false;
 
+  /// Multiplier on the automatic scale, and a translation in screen pixels.
+  ///
+  /// Layered on top of fit/follow rather than replacing them: the automatic
+  /// framing is right the large majority of the time, and what was missing was
+  /// the ability to go and look at one corner of a walk without losing it. Both
+  /// reset whenever the framing mode changes, because a pan that made sense
+  /// over the whole session means nothing in a 40 m follow window.
+  double _zoom = 1;
+  Offset _pan = Offset.zero;
+
+  /// Zoom at the start of the current pinch, so the gesture is relative.
+  double _zoomStart = 1;
+  Offset _panStart = Offset.zero;
+
+  bool get _adjusted => _zoom != 1 || _pan != Offset.zero;
+
+  void _reset() {
+    setState(() {
+      _zoom = 1;
+      _pan = Offset.zero;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -99,18 +123,34 @@ class _TrackViewState extends State<TrackView> {
           height: widget.height,
           width: double.infinity,
           child: ClipRect(
-            child: CustomPaint(
-              painter: _TrackPainter(
-                points: widget.points,
-                position: widget.position,
-                heading: widget.heading,
-                travelHeading: widget.travelHeading,
-                sigmaM: widget.sigmaM,
-                marks: widget.marks,
-                truthPoints: widget.truthPoints,
-                now: widget.now,
-                follow: _follow,
-                scheme: scheme,
+            child: GestureDetector(
+              onScaleStart: (_) {
+                _zoomStart = _zoom;
+                _panStart = _pan;
+              },
+              onScaleUpdate: (d) => setState(() {
+                // Clamped hard at both ends. Below 1:1 the fitted view already
+                // holds everything, and past 40x a metre fills the screen and
+                // the grid stops being able to label itself.
+                _zoom = (_zoomStart * d.scale).clamp(1.0, 40.0);
+                _pan = _panStart + d.focalPointDelta;
+              }),
+              child: CustomPaint(
+                painter: _TrackPainter(
+                  points: widget.points,
+                  position: widget.position,
+                  heading: widget.heading,
+                  travelHeading: widget.travelHeading,
+                  sigmaM: widget.sigmaM,
+                  marks: widget.marks,
+                  truthPoints: widget.truthPoints,
+                  now: widget.now,
+                  follow: _follow,
+                  zoom: _zoom,
+                  pan: _pan,
+                  scheme: scheme,
+                  colors: context.appColors,
+                ),
               ),
             ),
           ),
@@ -118,11 +158,28 @@ class _TrackViewState extends State<TrackView> {
         Positioned(
           top: 4,
           right: 4,
-          child: IconButton.filledTonal(
-            visualDensity: VisualDensity.compact,
-            tooltip: _follow ? 'Fit the whole walk' : 'Follow me at 40 m',
-            onPressed: () => setState(() => _follow = !_follow),
-            icon: Icon(_follow ? Icons.fit_screen : Icons.my_location, size: 18),
+          child: Row(
+            children: [
+              if (_adjusted)
+                IconButton.filledTonal(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Back to the automatic view',
+                  onPressed: _reset,
+                  icon: const Icon(Icons.zoom_out_map, size: 18),
+                ),
+              const SizedBox(width: 4),
+              IconButton.filledTonal(
+                visualDensity: VisualDensity.compact,
+                tooltip: _follow ? 'Fit the whole walk' : 'Follow me at 40 m',
+                onPressed: () => setState(() {
+                  _follow = !_follow;
+                  _zoom = 1;
+                  _pan = Offset.zero;
+                }),
+                icon: Icon(
+                    _follow ? Icons.fit_screen : Icons.my_location, size: 18),
+              ),
+            ],
           ),
         ),
       ],
@@ -140,7 +197,19 @@ class _TrackPainter extends CustomPainter {
   final List<Vec2> truthPoints;
   final Micros now;
   final bool follow;
+
+  /// Manual multiplier on the fitted scale, and a screen-space translation.
+  /// Both are 1 / zero when the view is following its automatic framing.
+  final double zoom;
+  final Offset pan;
+
   final ColorScheme scheme;
+
+  /// Semantic roles, so the three series here are drawn in the same colours the
+  /// charts use for the same meanings. These used to be `Colors.orangeAccent`
+  /// and friends, which ignore the theme entirely — the GPS band in particular
+  /// was near-invisible against a light surface.
+  final AppColors colors;
 
   /// Span of the follow window, metres. Wide enough to hold a couple of legs of
   /// a walk, tight enough that a single stride is visible.
@@ -164,7 +233,10 @@ class _TrackPainter extends CustomPainter {
     required this.truthPoints,
     required this.now,
     required this.follow,
+    required this.zoom,
+    required this.pan,
     required this.scheme,
+    required this.colors,
   });
 
   @override
@@ -213,17 +285,24 @@ class _TrackPainter extends CustomPainter {
     final centreY = (minY + maxY) / 2;
     final worldW = math.max(maxX - minX, _minSpanM);
     final worldH = math.max(maxY - minY, _minSpanM);
-    final scale = math.min(size.width / worldW, size.height / worldH);
+    // The manual zoom multiplies the fitted scale; the manual pan is applied in
+    // screen space afterwards, so dragging moves the picture by exactly the
+    // number of pixels the finger moved regardless of how far it is zoomed in.
+    final scale =
+        math.min(size.width / worldW, size.height / worldH) * zoom;
 
     Offset toScreen(Vec2 p) => Offset(
-          size.width / 2 + (p.x - centreX) * scale,
-          size.height / 2 - (p.y - centreY) * scale,
+          size.width / 2 + (p.x - centreX) * scale + pan.dx,
+          size.height / 2 - (p.y - centreY) * scale + pan.dy,
         );
 
     // Visible world extent after the aspect fit, which is wider than the
-    // requested window on one axis. The grid has to cover that, not the window.
-    final halfW = size.width / 2 / scale;
-    final halfH = size.height / 2 / scale;
+    // requested window on one axis. The grid has to cover that, not the window
+    // — plus however far the view has been panned, or the grid stops at the
+    // edge of where the automatic framing would have been and the panned-to
+    // area is left bare.
+    final halfW = size.width / 2 / scale + pan.dx.abs() / scale;
+    final halfH = size.height / 2 / scale + pan.dy.abs() / scale;
 
     _paintGrid(canvas, size, toScreen,
         left: centreX - halfW,
@@ -340,7 +419,7 @@ class _TrackPainter extends CustomPainter {
     // this colour is displacement leaking out of dancing, and that is a
     // different bug from a heading that drifted.
     canvas.drawPath(
-        stationary, stroke(2.5, Colors.orangeAccent.withValues(alpha: 0.55)));
+        stationary, stroke(2.5, colors.seriesPeer.withValues(alpha: 0.55)));
     canvas.drawPath(tail, stroke(3.0, scheme.primary));
 
     // Where the session began, which is the anchor every metre of drift is
@@ -379,7 +458,7 @@ class _TrackPainter extends CustomPainter {
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round
         ..strokeWidth = 7
-        ..color = Colors.lightGreenAccent.withValues(alpha: 0.22),
+        ..color = colors.seriesTruth.withValues(alpha: 0.22),
     );
     canvas.drawPath(
       path,
@@ -388,24 +467,26 @@ class _TrackPainter extends CustomPainter {
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round
         ..strokeWidth = 1.5
-        ..color = Colors.lightGreenAccent.withValues(alpha: 0.75),
+        ..color = colors.seriesTruth.withValues(alpha: 0.75),
     );
   }
 
   void _paintMarks(Canvas canvas, Offset Function(Vec2) toScreen) {
     for (var i = 0; i < marks.length; i++) {
       final at = toScreen(marks[i]);
-      canvas.drawCircle(at, 5, Paint()..color = Colors.greenAccent);
+      canvas.drawCircle(at, 5, Paint()..color = colors.statusOk);
       canvas.drawCircle(
         at,
         5,
         Paint()
           ..style = PaintingStyle.stroke
           ..strokeWidth = 1.5
+          // Fixed, not themed: this is a halo that has to separate the marker
+          // from whatever is under it, and what is under it is the track.
           ..color = Colors.black.withValues(alpha: 0.55),
       );
       _label(canvas, '${i + 1}', at + const Offset(0, -20),
-          color: Colors.greenAccent, centred: true, bold: true);
+          color: colors.statusOk, centred: true, bold: true);
     }
   }
 
@@ -594,5 +675,8 @@ class _TrackPainter extends CustomPainter {
       old.truthPoints.length != truthPoints.length ||
       old.now != now ||
       old.follow != follow ||
-      old.scheme != scheme;
+      old.zoom != zoom ||
+      old.pan != pan ||
+      old.scheme != scheme ||
+      old.colors != colors;
 }

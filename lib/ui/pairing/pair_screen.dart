@@ -4,6 +4,8 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../../ble/ephemeral_id.dart';
 import '../../session/paired_session.dart';
 import '../../session/pairing_payload.dart';
+import '../design/brand_mark.dart';
+import '../design/design.dart';
 import 'scan_screen.dart';
 
 /// Pairing: one phone shows a code, the other reads it.
@@ -28,40 +30,79 @@ class PairScreen extends StatelessWidget {
       appBar: AppBar(title: const Text('Pair with your friend')),
       body: SafeArea(
         child: ListView(
-          padding: const EdgeInsets.all(24),
+          padding: const EdgeInsets.fromLTRB(
+              Spacing.md, Spacing.xs, Spacing.md, Spacing.xl),
           children: [
-            Text('Do this outside, before you go in.',
-                style: theme.textTheme.titleLarge),
-            const SizedBox(height: 8),
-            Text(
-              'One of you shows a code and the other scans it. That is the only '
-              'thing the two phones ever send each other directly — after this '
-              'they only exchange where they think they are.',
-              style: theme.textTheme.bodyMedium?.copyWith(color: theme.hintColor),
-            ),
-            const SizedBox(height: 32),
-            FilledButton.icon(
-              onPressed: () => _create(context),
-              icon: const Icon(Icons.qr_code_2),
-              label: const Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
-                child: Text('Show a code'),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: Spacing.xs),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Do this outside, before you go in.',
+                    style: theme.textTheme.headlineSmall,
+                  ),
+                  const SizedBox(height: Spacing.xs),
+                  Text(
+                    'One of you shows a code and the other scans it. That is '
+                    'the only thing the two phones ever send each other '
+                    'directly — after this they only exchange where they think '
+                    'they are.',
+                    style: theme.textTheme.bodyMedium
+                        ?.copyWith(color: context.mutedColor),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 12),
-            OutlinedButton.icon(
-              onPressed: () => _join(context),
-              icon: const Icon(Icons.qr_code_scanner),
-              label: const Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
-                child: Text('Scan their code'),
-              ),
+            const SectionGap(),
+            // Given equal weight, as two halves of one decision rather than a
+            // primary action and a fallback. Whichever phone you are holding,
+            // exactly one of these is the right answer, and the app has no way
+            // of knowing which — so it must not imply one.
+            Row(
+              children: [
+                Expanded(
+                  child: _Choice(
+                    icon: Icons.qr_code_2,
+                    title: 'Show a code',
+                    subtitle: 'They scan it',
+                    onTap: () => _create(context),
+                  ),
+                ),
+                const SizedBox(width: Spacing.sm),
+                Expanded(
+                  child: _Choice(
+                    icon: Icons.qr_code_scanner,
+                    title: 'Scan theirs',
+                    subtitle: 'They show it',
+                    onTap: () => _join(context),
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 32),
-            _Note(
-              icon: Icons.wifi_off,
-              text: 'No internet, no account, no server. The pairing lives on '
-                  'these two phones and expires in 12 hours.',
+            const SectionGap(),
+            AppCard(
+              child: Column(
+                children: const [
+                  _Note(
+                    icon: Icons.wifi_off,
+                    text: 'No internet, no account, no server. The pairing '
+                        'lives on these two phones only.',
+                  ),
+                  SizedBox(height: Spacing.sm),
+                  _Note(
+                    icon: Icons.timer_outlined,
+                    text: 'It expires in 12 hours, so a phone lost tomorrow is '
+                        'not carrying a live key.',
+                  ),
+                  SizedBox(height: Spacing.sm),
+                  _Note(
+                    icon: Icons.visibility_off,
+                    text: 'Your name is never broadcast. What goes over the '
+                        'air is a tag that changes as you walk.',
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -86,6 +127,58 @@ class PairScreen extends StatelessWidget {
       pairedAt: DateTime.now(),
       peerName: payload.name.isEmpty ? 'your friend' : payload.name,
     ));
+  }
+}
+
+/// One of the two pairing routes, as a tappable tile.
+class _Choice extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  const _Choice({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return AppCard(
+      onTap: onTap,
+      outlined: true,
+      padding: const EdgeInsets.symmetric(
+          horizontal: Spacing.md, vertical: Spacing.lg),
+      child: Column(
+        children: [
+          Container(
+            width: 56,
+            height: 56,
+            decoration: BoxDecoration(
+              color: theme.colorScheme.primary.withValues(alpha: 0.12),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(icon, size: 28, color: theme.colorScheme.primary),
+          ),
+          const SizedBox(height: Spacing.sm),
+          Text(
+            title,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.titleSmall,
+          ),
+          const SizedBox(height: 2),
+          Text(
+            subtitle,
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodySmall
+                ?.copyWith(color: context.mutedColor),
+          ),
+        ],
+      ),
+    );
   }
 }
 
@@ -126,65 +219,70 @@ class _ShowCodeScreenState extends State<_ShowCodeScreen> {
       appBar: AppBar(title: const Text('Show this to your friend')),
       body: SafeArea(
         child: ListView(
-          padding: const EdgeInsets.all(24),
+          padding: const EdgeInsets.fromLTRB(
+              Spacing.md, Spacing.xs, Spacing.md, Spacing.xl),
           children: [
-            Center(
-              child: Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  // White regardless of theme. A dark-on-dark QR code does not
-                  // scan, and this screen is used at night with the brightness
-                  // turned down.
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(16),
+            Center(child: _CodeCard(payload: payload)),
+            const SizedBox(height: Spacing.md),
+            // The screen has no way of knowing whether it has been scanned, so
+            // it says so instead of sitting there looking like it is waiting
+            // for something it can detect. The animated mark is the honest
+            // version of a progress indicator: it says the app is alive, not
+            // that anything is happening.
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const BrandMark(size: 24, animated: true),
+                const SizedBox(width: Spacing.xs),
+                Flexible(
+                  child: Text(
+                    'Waiting for them to scan it',
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: context.mutedColor),
+                  ),
                 ),
-                child: QrImageView(
-                  data: payload,
-                  version: QrVersions.auto,
-                  size: 240,
-                  backgroundColor: Colors.white,
-                  // The key is the entire payload, so a code that scans as
-                  // something *almost* right is worse than one that does not
-                  // scan at all. High correction keeps it readable on a dim
-                  // screen at an angle.
-                  errorCorrectionLevel: QrErrorCorrectLevel.H,
-                ),
+              ],
+            ),
+            const SectionGap(),
+            AppCard(
+              child: Column(
+                children: [
+                  TextField(
+                    controller: _myName,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(
+                      labelText: 'Your name',
+                      helperText:
+                          'Shown on their phone. Goes into the code above.',
+                    ),
+                    onChanged: (_) => setState(() {}),
+                  ),
+                  const SizedBox(height: Spacing.md),
+                  TextField(
+                    controller: _theirName,
+                    textCapitalization: TextCapitalization.words,
+                    decoration: const InputDecoration(
+                      labelText: 'Their name',
+                      helperText: 'Shown on this phone. Never sent anywhere.',
+                    ),
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 24),
-            TextField(
-              controller: _myName,
-              textCapitalization: TextCapitalization.words,
-              decoration: const InputDecoration(
-                labelText: 'Your name',
-                helperText: 'Shown on their phone. Goes into the code above.',
-                border: OutlineInputBorder(),
-              ),
-              onChanged: (_) => setState(() {}),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              controller: _theirName,
-              textCapitalization: TextCapitalization.words,
-              decoration: const InputDecoration(
-                labelText: 'Their name',
-                helperText: 'Shown on this phone. Never sent anywhere.',
-                border: OutlineInputBorder(),
-              ),
-            ),
-            const SizedBox(height: 24),
+            const SizedBox(height: Spacing.lg),
             FilledButton(
               onPressed: _done,
-              child: const Padding(
-                padding: EdgeInsets.symmetric(vertical: 12),
-                child: Text('They have scanned it'),
-              ),
+              style:
+                  FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+              child: const Text('They have scanned it'),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: Spacing.sm),
             Text(
               'Your phone cannot tell when the code has been read — nothing is '
               'sent back. Tap once they say they have it.',
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor),
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: context.mutedColor),
             ),
           ],
         ),
@@ -202,6 +300,58 @@ class _ShowCodeScreenState extends State<_ShowCodeScreen> {
   }
 }
 
+/// The QR code, framed.
+///
+/// The white field is not a style choice and must survive any theme change: a
+/// dark-on-dark QR code does not scan, and this screen is used at night with
+/// the brightness turned down. See [FixedSurfaces], which is where those two
+/// colours are named precisely so a later sweep for "unthemed colours" does not
+/// helpfully break scanning.
+class _CodeCard extends StatelessWidget {
+  final String payload;
+
+  const _CodeCard({required this.payload});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(Spacing.md),
+      decoration: BoxDecoration(
+        color: FixedSurfaces.qrBackground,
+        borderRadius: BorderRadius.circular(Radii.lg),
+        boxShadow: [
+          BoxShadow(
+            color: Theme.of(context)
+                .colorScheme
+                .primary
+                .withValues(alpha: 0.18),
+            blurRadius: 32,
+            spreadRadius: -8,
+          ),
+        ],
+      ),
+      child: QrImageView(
+        data: payload,
+        version: QrVersions.auto,
+        size: 240,
+        backgroundColor: FixedSurfaces.qrBackground,
+        eyeStyle: const QrEyeStyle(
+          eyeShape: QrEyeShape.square,
+          color: FixedSurfaces.qrForeground,
+        ),
+        dataModuleStyle: const QrDataModuleStyle(
+          dataModuleShape: QrDataModuleShape.square,
+          color: FixedSurfaces.qrForeground,
+        ),
+        // The key is the entire payload, so a code that scans as something
+        // *almost* right is worse than one that does not scan at all. High
+        // correction keeps it readable on a dim screen at an angle.
+        errorCorrectionLevel: QrErrorCorrectLevel.H,
+      ),
+    );
+  }
+}
+
 class _Note extends StatelessWidget {
   final IconData icon;
   final String text;
@@ -214,11 +364,14 @@ class _Note extends StatelessWidget {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(icon, size: 18, color: theme.hintColor),
-        const SizedBox(width: 12),
+        Icon(icon, size: 18, color: context.mutedColor),
+        const SizedBox(width: Spacing.sm),
         Expanded(
-          child: Text(text,
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.hintColor)),
+          child: Text(
+            text,
+            style: theme.textTheme.bodySmall
+                ?.copyWith(color: context.mutedColor),
+          ),
         ),
       ],
     );

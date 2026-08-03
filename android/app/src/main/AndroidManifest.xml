@@ -44,8 +44,11 @@
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
     <uses-feature android:name="android.hardware.uwb" android:required="false" />
 
+    <!-- android:label is the product name, matching CFBundleDisplayName in
+         ios/Runner/Info.plist and MaterialApp.title. It was the Dart package
+         name, so the app appeared on the home screen as "offline_location". -->
     <application
-        android:label="offline_location"
+        android:label="Offline Location"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

@@ -8,7 +8,7 @@ import '../../core/replay/player.dart';
 import '../../core/replay/synthetic.dart';
 import '../../core/types.dart';
 import '../../session/track.dart';
-import '../widgets/tier_chip.dart';
+import '../design/design.dart';
 import 'debug_widgets.dart';
 import 'track_view.dart';
 
@@ -77,7 +77,8 @@ class _SyntheticTabState extends State<SyntheticTab> {
     final state = _current;
 
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(
+          Spacing.md, Spacing.xs, Spacing.md, Spacing.xl),
       children: [
         _SyntheticControls(
           drift: _driftRadPerMin,
@@ -129,42 +130,49 @@ class _SyntheticControls extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Synthetic session', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 4),
-            Text(
-              'Closed 20x15 m loop with a 2 min dance segment. True end position '
-              'is the origin, so any reported displacement is pure drift.',
-              style: Theme.of(context).textTheme.bodySmall,
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Synthetic session',
+              style: Theme.of(context).textTheme.titleSmall),
+          const SizedBox(height: Spacing.xxs),
+          Text(
+            'Closed 20x15 m loop with a 2 min dance segment. True end position '
+            'is the origin, so any reported displacement is pure drift.',
+            style: Theme.of(context)
+                .textTheme
+                .bodySmall
+                ?.copyWith(color: context.mutedColor),
+          ),
+          const SizedBox(height: Spacing.sm),
+          Text(
+            'Injected heading drift: ${drift.toStringAsFixed(2)} rad/min '
+            '(${(drift * 180 / math.pi).toStringAsFixed(1)} deg/min)',
+            style: AppTextStyles.numericSmall
+                .copyWith(color: context.mutedColor),
+          ),
+          Slider(
+            value: drift,
+            max: 0.2,
+            divisions: 20,
+            label: drift.toStringAsFixed(2),
+            onChanged: running ? null : onDriftChanged,
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton.icon(
+              onPressed: onRun,
+              icon: running
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.play_arrow),
+              label: Text(running ? 'Running' : 'Run'),
             ),
-            const SizedBox(height: 12),
-            Text('Injected heading drift: ${drift.toStringAsFixed(2)} rad/min '
-                '(${(drift * 180 / math.pi).toStringAsFixed(1)} deg/min)'),
-            Slider(
-              value: drift,
-              max: 0.2,
-              divisions: 20,
-              label: drift.toStringAsFixed(2),
-              onChanged: running ? null : onDriftChanged,
-            ),
-            Align(
-              alignment: Alignment.centerRight,
-              child: FilledButton.icon(
-                onPressed: onRun,
-                icon: running
-                    ? const SizedBox(
-                        width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                    : const Icon(Icons.play_arrow),
-                label: Text(running ? 'Running' : 'Run'),
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -228,14 +236,15 @@ class _TrackCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Card(
-      clipBehavior: Clip.antiAlias,
+    return AppCard(
+      padding: EdgeInsets.zero,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-            child: Text('Track', style: theme.textTheme.titleMedium),
+            padding: const EdgeInsets.fromLTRB(
+                Spacing.md, Spacing.md, Spacing.md, Spacing.xs),
+            child: Text('Track', style: theme.textTheme.titleSmall),
           ),
           TrackView(
             points: track.points,
@@ -248,11 +257,13 @@ class _TrackCard extends StatelessWidget {
             marks: const [Vec2.zero],
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+            padding: const EdgeInsets.fromLTRB(
+                Spacing.md, Spacing.xs, Spacing.md, Spacing.sm),
             child: Text(
               '${track.lengthM.toStringAsFixed(0)} m traced  ·  true end is the '
               'origin, so the gap between the line and the green mark is drift',
-              style: theme.textTheme.bodySmall,
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: context.mutedColor),
             ),
           ),
         ],

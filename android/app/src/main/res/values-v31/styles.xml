@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Android 12+ splash. The platform draws it from these attributes rather
+      than from @drawable/launch_background, which is why this file exists
+      alongside values/styles.xml and has to be kept in step with it by hand.
+
+      Parent is Black rather than the generated Light, for the same reason as in
+      values/styles.xml: the app's own default is dark regardless of the system
+      setting (see AppTheme in lib/ui/design/theme.dart), so matching the system
+      here means matching something the app is about to ignore.
+    -->
+    <style name="LaunchTheme" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:windowFullscreen">false</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">false</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowSplashScreenBackground">@color/window_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/android12splash</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/window_background</item>
+    </style>
+
+    <!--
+      Applied once the process has started, and left behind the Flutter UI.
+
+      This is the half of the cold start that is easy to miss: the API 31 splash
+      is torn down when the first frame is drawn, and whatever this theme's
+      window background is shows through in the gap. Generated as
+      ?android:colorBackground under a Light parent, which is white — the exact
+      flash the splash work was meant to remove, on the majority of devices.
+    -->
+    <style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:windowBackground">@color/window_background</item>
+    </style>
+</resources>

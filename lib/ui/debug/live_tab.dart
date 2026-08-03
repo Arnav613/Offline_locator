@@ -1,39 +1,16 @@
-import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 
-import '../../ble/channel_transport.dart';
-import '../../ble/ephemeral_id.dart';
 import '../../core/engine_state.dart';
 import '../../core/model.dart';
-import '../../core/pdr/heading_tracker.dart';
-import '../../core/types.dart';
 import '../../platform/duty_cycle.dart';
 import '../../session/live_session.dart';
-import '../../uwb/channel_uwb_transport.dart';
 import '../../uwb/uwb_coordinator.dart';
 import '../../uwb/uwb_transport.dart';
-import '../widgets/tier_chip.dart';
+import '../design/design.dart';
 import 'debug_widgets.dart';
-import 'track_view.dart';
-
-/// A fixed key so two debug builds recognise each other with no pairing flow.
-///
-/// **Debug only, and now structurally so.** Real pairing is the QR exchange in
-/// `ui/pairing/`, which generates a fresh key per session; this one means every
-/// install of this build is in the same session, which is exactly what makes
-/// bench testing possible and exactly what must not ship.
-///
-/// What keeps it out of a release build is that nothing reaches [DebugScreen]
-/// without `kDebugMode` — both entry points are in `ui/app.dart` and both are
-/// gated on it. Tree shaking then drops this constant with the screen. Do not
-/// add a third way in.
-final SessionKey _debugSessionKey = SessionKey(
-  Uint8List.fromList(sha256.convert(utf8.encode('offline_location/debug')).bytes),
-);
+import 'session_history.dart';
 
 /// Live sensors, on-device recording, and the ground-truth marker.
 ///
@@ -42,19 +19,23 @@ final SessionKey _debugSessionKey = SessionKey(
 /// including a stretch of dancing, return to the same spot and tap "mark" again.
 /// Because start and end are the same real place, the displacement between the
 /// two marks *is* the accumulated error.
+///
+/// The [LiveSession] is owned by [DebugScreen] rather than by this tab, because
+/// five tabs looking at it would otherwise mean five sets of radios and sensors.
+/// The track, frame check and sensor health that used to live at the bottom of
+/// this scroll have their own tabs now — they were the three things you most
+/// wanted to look at while walking and the three furthest from the top.
 class LiveTab extends StatefulWidget {
-  const LiveTab({super.key});
+  final LiveSession session;
+  final SessionHistory history;
+
+  const LiveTab({super.key, required this.session, required this.history});
 
   @override
   State<LiveTab> createState() => _LiveTabState();
 }
 
 class _LiveTabState extends State<LiveTab> {
-  final LiveSession _session = LiveSession(
-    transport: ChannelBleTransport(),
-    uwbTransport: ChannelUwbTransport(),
-    sessionKey: _debugSessionKey,
-  );
   final TextEditingController _label = TextEditingController();
 
   /// Defaults on: this is the measurement phase, and a reference track you have
@@ -63,66 +44,49 @@ class _LiveTabState extends State<LiveTab> {
   bool _gps = true;
 
   @override
-  void initState() {
-    super.initState();
-    _session.addListener(_onChange);
-  }
-
-  void _onChange() {
-    if (mounted) setState(() {});
-  }
-
-  @override
   void dispose() {
-    _session.removeListener(_onChange);
-    _session.dispose();
     _label.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final state = _session.state;
+    final session = widget.session;
+    final state = session.state;
 
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(
+          Spacing.md, Spacing.xs, Spacing.md, Spacing.xl),
       children: [
         _RecordingControls(
-          session: _session,
+          session: session,
           label: _label,
           gps: _gps,
           onGpsChanged: (v) => setState(() => _gps = v),
+          onStarted: widget.history.clear,
         ),
-        if (_session.error != null) ...[
-          const SizedBox(height: 12),
-          _ErrorCard(message: _session.error!),
+        if (session.error != null) ...[
+          const CardGap(),
+          _ErrorCard(message: session.error!),
         ],
+        const CardGap(),
+        _MeasurementCard(session: session),
         if (state != null) ...[
-          const SizedBox(height: 12),
-          _TrackCard(session: _session, state: state),
+          const CardGap(),
+          _GpsCard(session: session, state: state),
         ],
-        const SizedBox(height: 12),
-        _MeasurementCard(session: _session),
+        const CardGap(),
+        _LinkCard(session: session, state: state),
+        const CardGap(),
+        _UwbCard(session: session, state: state),
         if (state != null) ...[
-          const SizedBox(height: 12),
-          _GpsCard(session: _session, state: state),
-        ],
-        const SizedBox(height: 12),
-        _LinkCard(session: _session, state: state),
-        const SizedBox(height: 12),
-        _UwbCard(session: _session, state: state),
-        if (state != null) ...[
-          const SizedBox(height: 12),
-          _RelativeCard(session: _session, state: state),
-          const SizedBox(height: 12),
+          const CardGap(),
+          _RelativeCard(session: session, state: state),
+          const CardGap(),
           _LiveStateCard(state: state),
-          const SizedBox(height: 12),
-          _FrameCheckCard(session: _session),
-          const SizedBox(height: 12),
-          _SensorHealthCard(session: _session, state: state),
         ],
-        const SizedBox(height: 12),
-        _BackgroundCard(session: _session),
+        const CardGap(),
+        _BackgroundCard(session: session),
       ],
     );
   }
@@ -180,11 +144,16 @@ class _RecordingControls extends StatelessWidget {
   final bool gps;
   final ValueChanged<bool> onGpsChanged;
 
+  /// Called just before a new recording starts, so the charts and the timeline
+  /// drop the previous run rather than drawing the new one on top of its tail.
+  final VoidCallback onStarted;
+
   const _RecordingControls({
     required this.session,
     required this.label,
     required this.gps,
     required this.onGpsChanged,
+    required this.onStarted,
   });
 
   @override
@@ -193,168 +162,96 @@ class _RecordingControls extends StatelessWidget {
         session.status == LiveStatus.starting || session.status == LiveStatus.stopping;
     final running = session.isRunning;
 
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Recording', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 4),
-            Text(
-              'Everything the engine sees is written to a .olog, so the same '
-              'session replays on the laptop through the identical code path.',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: label,
-              enabled: !running && !busy,
-              decoration: const InputDecoration(
-                labelText: 'Label',
-                hintText: 'A55 pocket, closed loop, dancing 5 min',
-                isDense: true,
-                border: OutlineInputBorder(),
-              ),
-            ),
-            // Off indoors, where every fix is a wall reflection and the receiver
-            // is only costing battery. On outdoors, where it is the only thing
-            // that can say what the dead reckoning actually got wrong. Either
-            // way it never touches the estimate, so the two kinds of recording
-            // stay directly comparable.
-            SwitchListTile(
-              value: gps,
-              onChanged: running || busy ? null : onGpsChanged,
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              title: const Text('GPS truth track'),
-              subtitle: const Text(
-                'Records GNSS alongside, as a reference to score against. '
-                'Never fed back into the estimate.',
-                style: TextStyle(fontSize: 11),
-              ),
-            ),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: busy
-                        ? null
-                        : running
-                            ? session.stop
-                            : () => session.start(label: label.text.trim(), gps: gps),
-                    icon: Icon(running ? Icons.stop : Icons.fiber_manual_record),
-                    label: Text(running ? 'Stop' : 'Start'),
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  // One tap, no dialog. A marker's job is to stamp *when* you
-                  // were somewhere identifiable, and asking for an east/north
-                  // offset first put a keyboard between the tester and the spot
-                  // they were standing on — which is exactly the moment the
-                  // timestamp has to be taken.
-                  child: FilledButton.tonalIcon(
-                    onPressed: running ? session.mark : null,
-                    icon: const Icon(Icons.place),
-                    label: const Text('Mark'),
-                  ),
-                ),
-              ],
-            ),
-            if (session.logPath != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                session.logPath!,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// The estimated path, drawn as it happens.
-///
-/// The one card on this screen that is read at a glance mid-walk. Everything
-/// else here is a number that has to be compared against a remembered value;
-/// a line that curls, doubles back or fails to close says what went wrong
-/// without any arithmetic at all.
-class _TrackCard extends StatelessWidget {
-  final LiveSession session;
-  final EngineState state;
-
-  const _TrackCard({required this.session, required this.state});
-
-  @override
-  Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final track = session.track;
-    final offset = state.misalignmentOffset;
 
-    return Card(
-      clipBehavior: Clip.antiAlias,
+    return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('Track', style: theme.textTheme.titleMedium),
-                const SizedBox(height: 4),
-                Text(
-                  'Metres from the session origin, north up. Orange is footfalls '
-                  'the engine judged went nowhere — a knot of it is displacement '
-                  'leaking out of standing still. Green is GPS, where there was '
-                  'any: the estimate staying inside the band is as good as the '
-                  'reference can measure.',
-                  style: theme.textTheme.bodySmall,
+          Text('Recording', style: theme.textTheme.titleSmall),
+          const SizedBox(height: Spacing.xxs),
+          Text(
+            'Everything the engine sees is written to a .olog, so the same '
+            'session replays on the laptop through the identical code path.',
+            style: theme.textTheme.bodySmall
+                ?.copyWith(color: context.mutedColor),
+          ),
+          const SizedBox(height: Spacing.sm),
+          TextField(
+            controller: label,
+            enabled: !running && !busy,
+            decoration: const InputDecoration(
+              labelText: 'Label',
+              hintText: 'A55 pocket, closed loop, dancing 5 min',
+              isDense: true,
+            ),
+          ),
+          // Off indoors, where every fix is a wall reflection and the receiver
+          // is only costing battery. On outdoors, where it is the only thing
+          // that can say what the dead reckoning actually got wrong. Either
+          // way it never touches the estimate, so the two kinds of recording
+          // stay directly comparable.
+          SwitchListTile(
+            value: gps,
+            onChanged: running || busy ? null : onGpsChanged,
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: const Text('GPS truth track'),
+            subtitle: Text(
+              'Records GNSS alongside, as a reference to score against. '
+              'Never fed back into the estimate.',
+              style: theme.textTheme.labelSmall
+                  ?.copyWith(color: context.mutedColor, letterSpacing: 0),
+            ),
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: busy
+                      ? null
+                      : running
+                          ? session.stop
+                          : () {
+                              onStarted();
+                              session.start(
+                                  label: label.text.trim(), gps: gps);
+                            },
+                  icon: Icon(running ? Icons.stop : Icons.fiber_manual_record),
+                  label: Text(running ? 'Stop' : 'Start'),
                 ),
-              ],
+              ),
+              const SizedBox(width: Spacing.sm),
+              Expanded(
+                // One tap, no dialog. A marker's job is to stamp *when* you
+                // were somewhere identifiable, and asking for an east/north
+                // offset first put a keyboard between the tester and the spot
+                // they were standing on — which is exactly the moment the
+                // timestamp has to be taken.
+                child: FilledButton.tonalIcon(
+                  onPressed: running ? session.mark : null,
+                  icon: const Icon(Icons.place),
+                  label: const Text('Mark'),
+                ),
+              ),
+            ],
+          ),
+          if (session.logPath != null) ...[
+            const SizedBox(height: Spacing.sm),
+            // Monospaced, because this is a path someone is about to retype
+            // into an adb pull.
+            SelectableText(
+              session.logPath!,
+              style: AppTextStyles.numericSmall
+                  .copyWith(color: context.mutedColor),
             ),
-          ),
-          TrackView(
-            points: track.points,
-            position: state.selfPosition,
-            heading: state.selfHeading,
-            // Only when the correction is actually steering, so the solid arrow
-            // always points the way the line is being extended. While the offset
-            // is merely being observed it belongs in the readout below, not on a
-            // drawing of what the estimator did.
-            travelHeading:
-                state.misalignmentActive && offset != null ? state.selfHeading + offset : null,
-            sigmaM: state.selfPositionSigma,
-            marks: [for (final m in session.marks) m.estimatedPosition],
-            truthPoints: session.engine?.gpsTruth.truthInEstimateFrame ?? const [],
-            now: state.now,
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-            child: Text(
-              '${track.lengthM.toStringAsFixed(0)} m traced  ·  '
-              '${state.selfPosition.norm.toStringAsFixed(1)} m from origin  ·  '
-              '${track.length} pts'
-              '${track.thinnings == 0 ? '' : ' at ${track.spacingM.toStringAsFixed(1)} m'}',
-              style: theme.textTheme.bodySmall,
-            ),
-          ),
+          ],
         ],
       ),
     );
   }
 }
 
-/// UWB ranging, and — far more often — why it is not running.
-///
-/// Worth its own card despite almost always reading "no radio", because the
-/// three states below are otherwise indistinguishable on the readout: no
-/// hardware, hardware that never finished the handshake, and hardware that
-/// ranged and lost the peer. The first is permanent and fine, the second is a
-/// bug, and the third is just someone walking away.
 class _UwbCard extends StatelessWidget {
   final LiveSession session;
   final EngineState? state;
@@ -665,135 +562,6 @@ class _LiveStateCard extends StatelessWidget {
     );
   }
 }
-
-/// Checks that the native adapters agree with the conventions the engine assumes.
-///
-/// Worth having on screen rather than in a test, because the two things it
-/// catches are invisible in the data and identical to plausible physics:
-///
-///  * a quaternion applied the wrong way round — world gravity stays at +9.8 on
-///    a flat phone either way, and only diverges once the phone is tilted;
-///  * a magnetometer sign or frame flip — the dip comes out negated, which the
-///    gate rejects as `badInclination` on every sample, and that is
-///    indistinguishable on the readout from an honestly hostile room.
-///
-/// Hold the phone still and tilt it: world gravity must stay near (0, 0, +9.8)
-/// and the dip must stay near the local value (roughly +65 deg in northern
-/// Europe, negative in the southern hemisphere).
-class _FrameCheckCard extends StatelessWidget {
-  final LiveSession session;
-
-  const _FrameCheckCard({required this.session});
-
-  @override
-  Widget build(BuildContext context) {
-    final engine = session.engine;
-    final attitude = engine?.lastAttitude?.attitude;
-    final imu = engine?.lastImu;
-    final mag = engine?.lastMag;
-
-    String gravityRow;
-    if (attitude == null || imu == null) {
-      gravityRow = 'waiting for attitude';
-    } else {
-      final world = attitude.rotate(imu.accel);
-      final tilt = degrees(math.atan2(
-        math.sqrt(world.x * world.x + world.y * world.y),
-        world.z,
-      ));
-      gravityRow = '${world.z.toStringAsFixed(2)} m/s2 up, '
-          '${tilt.abs().toStringAsFixed(1)} deg off vertical';
-    }
-
-    String dipRow = 'waiting for magnetometer';
-    String northRow = '-';
-    String strengthRow = '-';
-    if (attitude != null && mag != null) {
-      final field = HeadingTracker.correctedField(mag);
-      final world = attitude.rotate(field);
-      final horizontal = math.sqrt(world.x * world.x + world.y * world.y);
-      strengthRow = '${field.norm.toStringAsFixed(1)} uT'
-          '${mag.bias == null ? "" : "  (bias ${mag.bias!.norm.toStringAsFixed(1)})"}';
-      dipRow = '${degrees(math.atan2(-world.z, horizontal)).toStringAsFixed(1)} deg';
-      northRow = '${degrees(math.atan2(world.x, world.y)).toStringAsFixed(0)} deg '
-          'in the platform frame';
-    }
-
-    return Section(
-      title: 'Frame check',
-      rows: [
-        ('world gravity', gravityRow),
-        ('field strength', strengthRow),
-        ('dip', dipRow),
-        ('magnetic north', northRow),
-      ],
-    );
-  }
-}
-
-class _SensorHealthCard extends StatelessWidget {
-  final LiveSession session;
-  final EngineState state;
-
-  const _SensorHealthCard({required this.session, required this.state});
-
-  @override
-  Widget build(BuildContext context) {
-    final s = state.stats;
-    final rate = session.imuRateHz;
-    final accept = s.magAcceptRate;
-    final info = session.deviceInfo;
-
-    return Section(
-      title: 'Sensors',
-      rows: [
-        if (info != null) ('device', '${info.device}  ${info.osVersion}'),
-        if (info != null)
-          (
-            'capabilities',
-            'uwb ${info.capabilities.hasUwb ? "yes" : "no"}, '
-                'baro ${info.capabilities.hasBarometer ? "yes" : "no"}'
-          ),
-        (
-          // Android quietly delivers slower than requested once the screen is
-          // off, and a halved rate changes step timing.
-          'imu rate',
-          rate == null ? '-' : '${rate.toStringAsFixed(1)} Hz'
-        ),
-        ('imu / att / mag', '${s.imuSamples} / ${s.attitudeSamples} / ${s.magSamples}'),
-        // A stall is invisible in the rate: 35 s of nothing inside a two-minute
-        // recording still averages 89.7 Hz, which reads as merely slow. Shown
-        // only once it is well past a sample period, so the normal case stays
-        // quiet — fifteen of sixteen sessions on 2026-08-02 peaked at 8 ms.
-        if (s.largestImuGap > 500000)
-          (
-            'longest gap',
-            '${(s.largestImuGap / kMicrosPerSecond).toStringAsFixed(1)} s'
-                '  <-- sensors stopped delivering'
-          ),
-        (
-          'mag gate',
-          accept == null ? '-' : '${(accept * 100).toStringAsFixed(1)}% accepted'
-        ),
-        // The reason matters more than the rate, because one of the reasons is
-        // something the tester can walk away from.
-        (
-          'mag verdict',
-          state.magGate == MagGateResult.deviceMagnet
-              ? 'MAGNET ON PHONE — move watch/case'
-              : state.magGate.name
-        ),
-        ('baro', state.selfCapabilities.hasBarometer ? '${s.baroSamples}' : 'absent'),
-        ('events recorded', '${session.eventsRecorded}'),
-        if (session.droppedSamples > 0)
-          ('dropped', '${session.droppedSamples}  <-- native buffer overran'),
-        if (s.outOfOrderEvents > 0)
-          ('out of order', '${s.outOfOrderEvents}  <-- check the sensor clock'),
-      ],
-    );
-  }
-}
-
 class _ErrorCard extends StatelessWidget {
   final String message;
 
@@ -802,26 +570,22 @@ class _ErrorCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return Card(
-      color: scheme.errorContainer,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.error_outline, color: scheme.onErrorContainer),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(message, style: TextStyle(color: scheme.onErrorContainer)),
-            ),
-          ],
-        ),
+    return AppCard(
+      accent: scheme.error,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.error_outline, size: 20, color: scheme.error),
+          const SizedBox(width: Spacing.sm),
+          Expanded(
+            child: Text(message, style: Theme.of(context).textTheme.bodySmall),
+          ),
+        ],
       ),
     );
   }
 }
 
-double degrees(double radians) => radians * 180 / math.pi;
 
 String formatDuration(Duration d) {
   final m = d.inMinutes;
