@@ -89,6 +89,13 @@ class Engine {
   bool _calibrated = false;
   Micros? _lastRendezvous;
 
+  /// When the shared frame was last defined. Null until the first alignment,
+  /// which is also the point before which no arrow should be drawn at all.
+  Micros? _lastAlignment;
+
+  /// Whether the pair have ever agreed on a shared north.
+  bool get isAligned => _lastAlignment != null;
+
   // --- Latest samples -------------------------------------------------------
 
   ImuEvent? _lastImu;
@@ -444,9 +451,33 @@ class Engine {
         _beginWalkTogether();
       case UserAction.walkTogetherEnd:
         _endWalkTogether(e.t);
+      case UserAction.align:
+        _applyAlignment(e.t);
       case UserAction.sessionEnd:
         _sessionActive = false;
     }
+  }
+
+  /// Both phones adopt their current facing as local north.
+  ///
+  /// The mirror image of a rendezvous: that one pins position and says nothing
+  /// about rotation, this one pins rotation and says nothing about position.
+  /// Together they are the only two corrections that need no walking.
+  ///
+  /// The frame offset is declared zero because both phones have just defined
+  /// their local north as the same physical direction. The sigma is the two
+  /// gestures' errors added in quadrature — each user aimed their own phone by
+  /// eye, and those mistakes are independent — which is why it is
+  /// `alignSigma * sqrt(2)` and not `alignSigma`.
+  ///
+  /// Nothing happens to the frame offset if this phone had no attitude to align
+  /// (it was never delivering heading either), because claiming the frames
+  /// agree while one of them does not exist is how a confidently wrong arrow
+  /// gets drawn.
+  void _applyAlignment(Micros t) {
+    if (!pdr.alignHeading(t)) return;
+    fusion.applyFrameAlignment(config.pdr.heading.alignSigma * math.sqrt2);
+    _lastAlignment = t;
   }
 
   /// The strongest correction the system has: the two phones are in the same
@@ -594,6 +625,7 @@ class Engine {
         rendezvousProposed: rendezvous.proposed,
         rendezvousHeldFor: rendezvous.heldFor(_now),
         walkingTogether: _walkTogetherOpen,
+        aligned: isAligned,
         lastFusionUpdate: fusion.lastUpdate,
         syncNudge: fusion.anchored &&
             fusion.positionSigmaM > config.syncNudgeSigmaM,

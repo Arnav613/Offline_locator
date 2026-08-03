@@ -51,7 +51,19 @@ import 'dart:typed_data';
 /// or misbehaving stack would otherwise reassemble into a well-formed message of
 /// whatever type happened to sit at 0.
 enum ControlFrameType {
-  uwbHandshake(1);
+  uwbHandshake(1),
+
+  /// "Align now" — the peer should adopt its current facing as local north.
+  ///
+  /// Carries no payload: the message *is* the instant. Sending a timestamp
+  /// would be worse than useless, because the two phones share no clock base —
+  /// each stamps events with its own monotonic uptime.
+  ///
+  /// Latency therefore sets the accuracy of the shared frame. At BLE
+  /// notification speed that is single-digit milliseconds, over which two phones
+  /// held still by hand move immeasurably; it is the humans' aim, not the link,
+  /// that dominates the error budget here.
+  align(2);
 
   const ControlFrameType(this.wireValue);
   final int wireValue;

@@ -100,9 +100,24 @@ class HeadingTracker {
   Vec3? _lastBias;
   Micros? _lastBiasTime;
 
-  /// Candidate offsets waiting to agree with each other before the very first
-  /// absolute fix is adopted. See [HeadingConfig.magBootstrapSamples].
-  final List<double> _bootstrap = [];
+  /// Whether [alignToSharedNorth] has run. The frame has no meaning before it.
+  bool _aligned = false;
+
+  /// The uncertainty of the datum currently defining the frame.
+  ///
+  /// The irreducible part of the heading error: every later correction is
+  /// measured against this datum, so none of them can do better than it did.
+  /// Kept rather than recomputed because the datum's quality depends on where
+  /// it came from — an alignment gesture and a GPS course are not equally good,
+  /// and the floor has to follow whichever one is in force.
+  double _datumSigma = double.infinity;
+
+  /// The field's bearing in the reference frame at the moment of alignment.
+  ///
+  /// The magnetometer is only ever compared against this, never against north,
+  /// so whatever local distortion the phone was sitting in when it was captured
+  /// cancels out of every subsequent correction.
+  double? _magAnchorBearing;
 
   int _accepted = 0;
   int _evaluated = 0;
@@ -296,70 +311,122 @@ class HeadingTracker {
     return MagGateResult.accepted;
   }
 
-  /// Nudges the offset toward the heading implied by the magnetometer.
+  /// Cancels the gyro drift the magnetometer has seen since the alignment.
+  ///
+  /// **This never sets an absolute heading, and that is the entire point.** The
+  /// magnetometer is asked one question only — "has the field direction moved
+  /// relative to the platform's yaw origin since we aligned?" — and any answer
+  /// is attributed to the origin drifting, not to the field being north.
+  ///
+  /// The distinction matters because the two phones are metres apart in a room
+  /// full of steel and speaker magnets, where each measures a different
+  /// magnetic north. Steering each phone onto its own reading would pull the two
+  /// local frames apart by exactly the disagreement between two hostile field
+  /// samples, which is the one error the shared frame cannot absorb. A
+  /// differential correction is blind to that: a constant local bias, however
+  /// wrong, cancels in the difference.
+  ///
+  /// What it is *not* blind to is the field varying from place to place, which
+  /// walking makes look like drift. Hence a gain far smaller than the old
+  /// absolute one, and a sigma that is never allowed below the alignment's own.
   void _applyCorrection(MagEvent e, Vec3 field) {
     final attitude = _attitude!;
-    final rawYaw = _rawYaw;
-    if (rawYaw == null) return;
+    if (_rawYaw == null) return;
 
-    // Magnetic north's bearing within the platform's arbitrary reference frame.
+    // Bearing of the field within the platform's arbitrary reference frame.
+    // Called a reference bearing rather than "north" on purpose: nothing here
+    // claims it points at north, only that it should hold still.
     final world = attitude.rotate(field);
-    final northBearing = math.atan2(world.x, world.y);
+    final fieldBearing = math.atan2(world.x, world.y);
 
-    // Offset that places the heading correctly relative to magnetic north.
-    //
-    // Magnetic north sits at local bearing zero by definition, and
-    // [localFromReference] maps it to `northBearing + offset`, so the offset
-    // that satisfies both is `-northBearing`. The sign is unobservable whenever
-    // the platform's yaw origin happens to sit near north, which is why it is
-    // worth stating rather than deriving in the head.
-    final targetOffset = wrapPi(-northBearing);
-    final error = angleDiff(targetOffset, _offset);
-
-    // Never tighter than this, whichever path taken. The magnetometer is allowed
-    // to bound gyro drift and not to claim precision, because indoors it is both
-    // the only absolute reference available and the sensor most likely to be
-    // confidently wrong. See [HeadingConfig.magFloorSigma].
-    final floor = math.max(config.correctedSigma, config.magFloorSigma);
-
-    if (!_offsetSigma.isFinite) {
-      // First usable fix. There is nothing to average against — sigma is
-      // infinite — so whatever is adopted here becomes the frame outright, and
-      // adopting a single sample was a real hazard: in a venue full of speaker
-      // magnets one plausible reading can arrive between two hostile ones and
-      // take the entire heading with it.
-      //
-      // So a handful have to agree first. Note these are *offsets*, not raw
-      // north bearings: turning the phone moves the field and the yaw origin
-      // together, so this quantity holds still while the user walks in circles,
-      // and scatter in it really is disagreement rather than motion.
-      _bootstrap.add(targetOffset);
-      if (_bootstrap.length < config.magBootstrapSamples) return;
-
-      if (circularConcentration(_bootstrap) < config.magBootstrapConcentration) {
-        // Slide rather than clear, so the test is "the last N agreed" and a room
-        // that settles can still bootstrap. A room that never settles never does,
-        // which is the intended outcome.
-        _bootstrap.removeAt(0);
-        return;
-      }
-
-      final agreed = circularMean(_bootstrap);
-      _bootstrap.clear();
-      if (agreed == null) return;
-
-      _offset = agreed;
-      _offsetSigma = floor;
-    } else {
-      _offset = wrapPi(_offset + config.magCorrectionGain * error);
-      // Shrink toward, never below, the accuracy a single indoor fix deserves.
-      _offsetSigma = math.max(
-        floor,
-        _offsetSigma * (1 - config.magCorrectionGain),
-      );
+    // Nothing to be differential against until the frame has a datum. Samples
+    // before the alignment are gated, counted and then discarded, which is the
+    // honest outcome: the offset really is unknown, and inventing one from the
+    // magnetometer is precisely the behaviour being removed.
+    final anchor = _magAnchorBearing;
+    if (anchor == null) {
+      if (_aligned) _magAnchorBearing = fieldBearing;
+      return;
     }
+
+    // How far the reference frame has rotated under us since the anchor. A
+    // frame rotating by +d moves every bearing within it by -d, so the drift is
+    // the negation of the change in the field's bearing.
+    final drift = -angleDiff(fieldBearing, anchor);
+
+    // Chase only a fraction of it, and move the anchor by the same fraction so
+    // the correction converges instead of reapplying the same error forever.
+    _offset = wrapPi(_offset + config.magDifferentialGain * drift);
+    _magAnchorBearing =
+        wrapPi(anchor + config.magDifferentialGain * angleDiff(fieldBearing, anchor));
+
+    // Undo the growth drift caused, but never claim to be better than the
+    // gesture that defined the frame — every correction here is measured
+    // against that datum and inherits its error.
+    //
+    // The floor is the datum's own error, not a constant. Undoing drift can
+    // return the estimate to how good the datum was and no further, because
+    // that error is still sitting underneath it — but a GPS course fix is
+    // tighter than the alignment gesture, and flooring at the gesture would
+    // *widen* it on the next sample. Cancelling drift is not new information
+    // about the frame and must never make the estimate worse than it found it.
+    _offsetSigma = math.max(
+      _datumSigma,
+      _offsetSigma * (1 - config.magDifferentialGain),
+    );
     _lastCorrection = e.t;
   }
+
+  /// Adopts the phone's current facing as local north.
+  ///
+  /// The shared frame is defined here and nowhere else: both phones run this at
+  /// the same moment, pointing the same way, so their local norths coincide
+  /// without either one knowing where the Earth's north is.
+  ///
+  /// Heading becomes exactly zero, by construction — `heading` is
+  /// `offset - rawYaw`, so the offset that zeroes it is `rawYaw` itself.
+  ///
+  /// Returns false when there is no attitude yet, in which case nothing is
+  /// aligned and the caller should say so rather than report success: an
+  /// alignment the user believes happened, and did not, is worse than one that
+  /// visibly failed.
+  bool alignToSharedNorth(Micros t) {
+    final rawYaw = _rawYaw;
+    if (rawYaw == null) return false;
+    _adoptDatum(rawYaw, config.alignSigma, t);
+    return true;
+  }
+
+  /// Establishes the frame, however the caller came to know it.
+  ///
+  /// Shared by the alignment gesture and by [applyAbsoluteHeading], because
+  /// they are the same act: both replace the offset outright and both make the
+  /// frame meaningful where it was not. Anything that establishes the frame must
+  /// also re-anchor the magnetometer, or the differential correction would
+  /// replay every degree of drift it had already cancelled against the old
+  /// datum.
+  void _adoptDatum(double offset, double sigma, Micros t) {
+    _offset = wrapPi(offset);
+    _offsetSigma = sigma;
+    _datumSigma = sigma;
+    _aligned = true;
+    _lastCorrection = t;
+    _now = math.max(_now, t);
+
+    final attitude = _attitude;
+    final field = _lastField;
+    if (attitude != null && field != null) {
+      final world = attitude.rotate(field);
+      _magAnchorBearing = math.atan2(world.x, world.y);
+    } else {
+      // Taken from the next accepted sample instead.
+      _magAnchorBearing = null;
+    }
+  }
+
+  /// Whether the session's shared frame has been established. Until it has,
+  /// [heading] is unmoored and [sigma] is infinite.
+  bool get isAligned => _aligned;
 
   /// Heading confidence decays with time since the last absolute correction.
   ///
@@ -381,10 +448,7 @@ class HeadingTracker {
     final rawYaw = _rawYaw;
     if (rawYaw == null) return;
     // Inverting `heading = offset - rawYaw`.
-    _offset = wrapPi(headingRad + rawYaw);
-    _offsetSigma = sigma ?? config.correctedSigma;
-    _lastCorrection = t;
-    _now = math.max(_now, t);
+    _adoptDatum(headingRad + rawYaw, sigma ?? config.correctedSigma, t);
   }
 
   Duration? timeSinceCorrection(Micros now) =>
@@ -401,7 +465,9 @@ class HeadingTracker {
     _lastGate = MagGateResult.noAttitude;
     _lastBias = null;
     _lastBiasTime = null;
-    _bootstrap.clear();
+    _aligned = false;
+    _magAnchorBearing = null;
+    _datumSigma = double.infinity;
     _accepted = 0;
     _evaluated = 0;
   }

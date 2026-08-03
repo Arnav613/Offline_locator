@@ -222,6 +222,13 @@ class PdrEngine {
   double? get heading => _heading.heading;
   double get headingSigma => _heading.sigma;
   bool get headingConfident => _heading.isConfident;
+  bool get headingAligned => _heading.isAligned;
+
+  /// Adopts the phone's current facing as the session's local north. Returns
+  /// false if there is no attitude yet, so the caller can report the failure
+  /// rather than let the user believe an alignment happened.
+  bool alignHeading(Micros t) => _heading.alignToSharedNorth(t);
+
   double? get magAcceptRate => _heading.acceptRate;
   MagGateResult get lastMagGate => _heading.lastGateResult;
   double get stepLengthK => _stepLength.k;

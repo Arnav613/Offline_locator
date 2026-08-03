@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:offline_location/core/engine.dart';
+import 'package:offline_location/core/events.dart';
 import 'package:offline_location/core/engine_config.dart';
 import 'package:offline_location/core/model.dart';
 import 'package:offline_location/core/pdr/pdr_config.dart';
@@ -17,6 +18,34 @@ import 'package:offline_location/core/replay/synthetic.dart';
 /// These budgets are deliberately loose. They exist to catch regressions, not to
 /// certify accuracy — the synthetic is a model, and only real data can say
 /// whether the pipeline works.
+
+/// Replays [events], declaring the heading frame known once there is an
+/// attitude to declare it against.
+///
+/// These fixtures used to get that from the magnetometer, which no longer
+/// establishes a frame at all. They are single-phone PDR regressions, so what
+/// they need is the frame the truth is written in — not the alignment gesture,
+/// which would rotate the estimate onto whatever direction the phone happened
+/// to be held in on the first sample and leave every bearing expectation below
+/// measuring that instead of the thing under test.
+///
+/// Passing the tracker its own current heading is what keeps the frame put: the
+/// offset starts at zero, so `heading` already reads the fixture's world
+/// bearing, and re-adopting it moves nothing while making it trusted.
+void _handleAligned(Engine engine, List<Event> events) {
+  var seeded = false;
+  for (final event in events) {
+    engine.handle(event);
+    if (!seeded && event is AttitudeEvent) {
+      final heading = engine.pdr.heading;
+      if (heading != null) {
+        seeded = true;
+        engine.pdr.applyAbsoluteHeading(heading, t: event.t);
+      }
+    }
+  }
+}
+
 ({Engine engine, SyntheticResult truth}) _run({
   double drift = 0.0,
   Duration dance = const Duration(minutes: 2),
@@ -33,7 +62,7 @@ import 'package:offline_location/core/replay/synthetic.dart';
     selfCapabilities: log.header.capabilities,
     config: config,
   );
-  engine.handleAll(log.events);
+  _handleAligned(engine, log.events);
   return (engine: engine, truth: truth);
 }
 
@@ -121,7 +150,7 @@ void main() {
       // silently rejecting everything and heading is running open-loop while the
       // headline number looks fine by coincidence.
       const openLoop = EngineConfig(
-        pdr: PdrConfig(heading: HeadingConfig(magCorrectionGain: 0.0)),
+        pdr: PdrConfig(heading: HeadingConfig(magDifferentialGain: 0.0)),
       );
 
       final clean =
@@ -139,7 +168,7 @@ void main() {
       final openLoop = _run(
         drift: 0.2,
         config: const EngineConfig(
-          pdr: PdrConfig(heading: HeadingConfig(magCorrectionGain: 0.0)),
+          pdr: PdrConfig(heading: HeadingConfig(magDifferentialGain: 0.0)),
         ),
       ).engine.snapshot().selfPosition.norm;
 
@@ -179,8 +208,8 @@ void main() {
     ({double error, double sigma}) walk(List<WalkLeg> legs) {
       final truth = SyntheticWalk.generate(SyntheticConfig(seed: 22, legs: legs));
       final log = LogPlayer.parse(truth.lines);
-      final engine = Engine(selfCapabilities: log.header.capabilities)
-        ..handleAll(log.events);
+      final engine = Engine(selfCapabilities: log.header.capabilities);
+      _handleAligned(engine, log.events);
       final s = engine.snapshot();
       return (
         error: (s.selfPosition - truth.trueEndPosition).norm,

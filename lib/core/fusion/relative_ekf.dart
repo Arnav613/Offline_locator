@@ -380,6 +380,33 @@ class RelativeEkf {
     _scalarUpdate(0, 1, 0, measured.y - _dy, r);
   }
 
+  /// Declares the two phones' local frames to coincide, to within [sigmaRad].
+  ///
+  /// Called when both phones adopt their current facing as local north at the
+  /// same instant. That is a direct statement about the frame offset — it is
+  /// zero — and it is the only correction that observes rotation without anyone
+  /// having to walk anywhere, which is what a rendezvous conspicuously cannot do
+  /// (see [updateRendezvous]).
+  ///
+  /// Written as a covariance reset rather than a measurement update because it
+  /// replaces the prior outright: before the alignment the offset is unknown
+  /// over the whole circle, and no Kalman gain computed against a sigma of pi
+  /// would take a fraction of that seriously enough.
+  ///
+  /// The cross-covariances to position go with it. Keeping correlations built
+  /// against the discarded belief would let the filter infer position from a
+  /// frame offset that no longer has anything to do with it, and can leave the
+  /// matrix non-positive-definite — a state from which the gains stop meaning
+  /// anything at all.
+  void applyFrameAlignment(double sigmaRad) {
+    _theta = 0;
+    _p[2] = 0;
+    _p[5] = 0;
+    _p[6] = 0;
+    _p[7] = 0;
+    _p[8] = sigmaRad * sigmaRad;
+  }
+
   /// One scalar Kalman update with measurement row `h` and noise `r`.
   void _scalarUpdate(double h0, double h1, double h2, double innovation, double r) {
     // ph = P * h^T. P is symmetric, so this is also (h * P)^T, which is what the

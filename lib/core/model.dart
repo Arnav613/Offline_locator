@@ -244,5 +244,23 @@ enum UserAction {
   walkTogetherStart,
   walkTogetherEnd,
 
+  /// "Both phones are pointing the same way, now."
+  ///
+  /// This is what defines local north, and it is the *only* thing that does.
+  /// The session's shared frame is whatever direction the two phones were held
+  /// in at this instant; neither phone ever learns, or needs, where the Earth's
+  /// north is.
+  ///
+  /// Deliberately not derived from the magnetometer. Two phones metres apart in
+  /// a venue full of steel and speaker magnets do not measure the same magnetic
+  /// north, so anchoring each phone to its own reading builds the disagreement
+  /// straight into the shared frame — which is the one quantity the whole
+  /// relative solution depends on. Agreeing with each other matters here;
+  /// agreeing with the Earth does not.
+  ///
+  /// One phone raises this and the peer applies it too, over the link, so both
+  /// latch the same moment rather than two taps a second apart.
+  align,
+
   sessionEnd,
 }
