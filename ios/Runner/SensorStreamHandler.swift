@@ -139,8 +139,9 @@ final class SensorStreamHandler: NSObject, FlutterStreamHandler, CLLocationManag
   private func machineIdentifier() -> String {
     var info = utsname()
     uname(&info)
-    let identifier = withUnsafePointer(to: &info.machine) { pointer in
-      pointer.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: info.machine)) {
+    let machine = info.machine
+    let identifier = withUnsafePointer(to: machine) { pointer in
+      pointer.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: machine)) {
         String(validatingUTF8: $0) ?? "unknown"
       }
     }
@@ -256,7 +257,7 @@ final class SensorStreamHandler: NSObject, FlutterStreamHandler, CLLocationManag
 
     if gpsRunning {
       gpsRunning = false
-      let end = { [weak self] in self?.location.stopUpdatingLocation() }
+      let end: () -> Void = { [weak self] in self?.location.stopUpdatingLocation() }
       if Thread.isMainThread { end() } else { DispatchQueue.main.async(execute: end) }
     }
 

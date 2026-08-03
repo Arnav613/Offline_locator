@@ -216,7 +216,7 @@ class BleHandler: NSObject, FlutterStreamHandler {
   /// notifications without reporting a disconnection. The symptom is a link that
   /// says it is connected and never carries another packet.
   func centralManager(_ manager: CBCentralManager, willRestoreState dict: [String: Any]) {
-    guard let restored = dict[CBCentralManagerRestoredStatePeripherals] as? [CBPeripheral] else {
+    guard let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] else {
       return
     }
 
