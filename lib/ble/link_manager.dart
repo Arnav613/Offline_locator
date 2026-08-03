@@ -150,6 +150,16 @@ class LinkManager {
 
   int get reconnects => _reconnects;
 
+  /// The most recent availability reading, including the ones taken by the
+  /// periodic recheck rather than by [start].
+  ///
+  /// Without this the UI could only ever show the reading from session start:
+  /// [_maybeRecheckAvailability] discarded what [start] returned, so a radio
+  /// that became available later stayed labelled unavailable on screen even
+  /// though the link itself had come up.
+  BleAvailability? get lastAvailability => _lastAvailability;
+  BleAvailability? _lastAvailability;
+
   /// Engine events produced by the link, in the order they occurred.
   ///
   /// Drained by the session loop and fed to the engine alongside sensor events,
@@ -168,6 +178,7 @@ class LinkManager {
   Future<BleAvailability> start(Micros now) async {
     final availability = await transport.availability();
     _lastAvailabilityCheck = now;
+    _lastAvailability = availability;
     if (!availability.ready) {
       // Not fatal and not final: [tick] keeps asking, so a radio switched on
       // later still joins the session.

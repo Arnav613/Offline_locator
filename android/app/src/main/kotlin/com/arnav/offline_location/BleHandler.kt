@@ -166,7 +166,14 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
                 // Genuinely absent on some devices. A pair where neither can
                 // advertise never connects, and the user deserves to be told
                 // that rather than watching a spinner all night.
-                "canAdvertise" to adapter.isMultipleAdvertisementSupported,
+                // Whether this radio can advertise *at all*, which is what the
+                // Dart side actually branches on. Not
+                // `isMultipleAdvertisementSupported`: that reports the ability to
+                // run several concurrent advertisements, and a large number of
+                // otherwise capable phones answer false to it. Those phones were
+                // being told they could not advertise, so Dart never called
+                // startAdvertising and the peer never saw them.
+                "canAdvertise" to (adapter.bluetoothLeAdvertiser != null),
                 "reason" to null,
             )
         }

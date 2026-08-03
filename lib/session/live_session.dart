@@ -183,7 +183,11 @@ class LiveSession extends ChangeNotifier {
 
   /// Why the radio is not running, when it is not. Surfaced so the UI can say
   /// "Bluetooth is off" instead of showing a spinner all night.
-  BleAvailability? get bleAvailability => _bleAvailability;
+  /// Prefers the link manager's own latest reading, which the periodic recheck
+  /// keeps current, and falls back to the one captured at startup for the window
+  /// before the manager exists (or when it failed to start at all).
+  BleAvailability? get bleAvailability =>
+      _link?.lastAvailability ?? _bleAvailability;
 
   bool get isRunning => _status == LiveStatus.running;
 

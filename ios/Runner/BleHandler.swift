@@ -68,7 +68,7 @@ class BleHandler: NSObject, FlutterStreamHandler {
     let args = call.arguments as? [String: Any]
     switch call.method {
     case "availability":
-      result(availability())
+      resolveAvailability(result)
     case "startAdvertising":
       let id = (args?["id"] as? FlutterStandardTypedData)?.data ?? Data()
       startAdvertising(id)
@@ -126,6 +126,45 @@ class BleHandler: NSObject, FlutterStreamHandler {
   }
 
   // --- Availability ---------------------------------------------------------
+
+  /// Callers waiting for `central` to report a settled state.
+  private var pendingAvailability: [FlutterResult] = []
+
+  /// Answers an `availability` call, waiting for the adapter to settle first.
+  ///
+  /// A freshly constructed `CBCentralManager` reports `.unknown` — the real
+  /// state does not arrive until `centralManagerDidUpdateState` fires, one or
+  /// more runloop turns later. Answering synchronously therefore reported
+  /// "Bluetooth is off" on a phone whose Bluetooth was on, every time the
+  /// managers were built, which is always the case on the first call.
+  ///
+  /// So the reply is deferred until the state is real. The timeout exists
+  /// because a reply that never comes leaves the Dart `await` hanging forever,
+  /// which is a worse failure than a pessimistic answer.
+  private func resolveAvailability(_ result: @escaping FlutterResult) {
+    ensureManagers()
+    let state = central?.state ?? .unknown
+    guard state == .unknown || state == .resetting else {
+      result(availability())
+      return
+    }
+
+    pendingAvailability.append(result)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+      guard let self = self else { return }
+      // Still unsettled: answer pessimistically. Dart re-polls on a timer, so
+      // this is a "not yet", not a verdict.
+      self.flushPendingAvailability()
+    }
+  }
+
+  private func flushPendingAvailability() {
+    guard !pendingAvailability.isEmpty else { return }
+    let waiting = pendingAvailability
+    pendingAvailability.removeAll()
+    let current = availability()
+    for result in waiting { result(current) }
+  }
 
   private func availability() -> [String: Any?] {
     ensureManagers()
@@ -360,6 +399,9 @@ class BleHandler: NSObject, FlutterStreamHandler {
 extension BleHandler: CBCentralManagerDelegate {
 
   func centralManagerDidUpdateState(_ manager: CBCentralManager) {
+    // The state is now real, so anyone who asked before it settled can be told.
+    flushPendingAvailability()
+
     if manager.state == .poweredOn, wantsScanning {
       // The adapter came on after we were asked to scan. Resuming here rather
       // than failing the original call is what makes "switch Bluetooth on"
