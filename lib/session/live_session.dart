@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 
 import '../ble/ble_transport.dart';
+import '../ble/control_frame.dart';
 import '../ble/ephemeral_id.dart';
 import '../ble/link_manager.dart';
 import '../core/engine.dart';
@@ -378,6 +380,49 @@ class LiveSession extends ChangeNotifier {
     _dispatch(UserActionEvent(engine.now, action: action));
     _state = engine.snapshot();
     notifyListeners();
+
+    // An alignment is the one action that is meaningless on one phone alone: it
+    // defines a frame *shared* with the peer. Told rather than asked, and not
+    // awaited — the local frame is already set, and a peer that misses the
+    // frame simply stays on its old one until someone taps again.
+    if (action == UserAction.align) {
+      unawaited(_broadcastAlign());
+    }
+  }
+
+  /// Tells the peer to align too, as close to this instant as the link allows.
+  ///
+  /// Deliberately fire-and-forget. Control frames ride unacknowledged BLE
+  /// notifications, so there is no delivery to await, and blocking the tap on a
+  /// radio round-trip would put the two phones *further* apart in time rather
+  /// than closer.
+  Future<void> _broadcastAlign() async {
+    final link = _link;
+    if (link == null) return;
+    try {
+      await link.sendControl(ControlFrameType.align, Uint8List(0));
+    } catch (_) {
+      // A radio that refuses the frame must not take the local alignment with
+      // it: this phone is aligned either way, and the peer can be told again.
+    }
+  }
+
+  /// Routes a control message to whatever owns it.
+  ///
+  /// An inbound alignment is applied exactly as a local tap would be, which is
+  /// the whole point — both phones run the same code path at nearly the same
+  /// moment. It is *not* rebroadcast, or two phones would volley the frame back
+  /// and forth for as long as the link stayed up.
+  void _onControlMessage(ControlMessage message) {
+    if (message.type == ControlFrameType.align) {
+      final engine = _engine;
+      if (engine == null || !_sessionStartInjected) return;
+      _dispatch(UserActionEvent(engine.now, action: UserAction.align));
+      _state = engine.snapshot();
+      notifyListeners();
+      return;
+    }
+    _uwb?.onControlMessage(message);
   }
 
   void _onBatch(SensorBatch batch) {
@@ -521,7 +566,7 @@ class LiveSession extends ChangeNotifier {
         // Resolved at call time rather than captured, because the coordinator
         // is built below from this very manager — binding it eagerly would be
         // circular.
-        onControlMessage: (message) => _uwb?.onControlMessage(message),
+        onControlMessage: _onControlMessage,
       )..nextEphemeralId = (_) => EphemeralId.generate(key);
       _link = manager;
 

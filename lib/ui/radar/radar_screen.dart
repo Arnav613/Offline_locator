@@ -166,6 +166,19 @@ class _RadarScreenState extends State<RadarScreen> {
       ));
     }
 
+    // Before anything else worth acting on: with no shared frame there is no
+    // such thing as a direction to the peer, so this is not one prompt among
+    // several but the precondition for the screen meaning anything.
+    if (state != null && !state.aligned) {
+      banners.add(_Banner(
+        icon: Icons.explore,
+        text: 'Hold both phones side by side, pointing the same way, then tap. '
+            'That is what tells them which way is which.',
+        colour: theme.colorScheme.primary,
+        action: ('Aligned', () => _live.act(UserAction.align)),
+      ));
+    }
+
     if (state != null && state.rendezvousProposed) {
       banners.add(_Banner(
         icon: Icons.people,
@@ -382,6 +395,21 @@ class _Footer extends StatelessWidget {
             label: const Padding(
               padding: EdgeInsets.symmetric(vertical: 12),
               child: Text("We're together"),
+            ),
+          ),
+          const SizedBox(height: 8),
+          // Always available, not only before the first alignment. Heading is
+          // the quantity that decays fastest, and a user watching the arrow
+          // point somewhere they know is wrong needs a way to say so without
+          // restarting the session and losing the recording.
+          OutlinedButton.icon(
+            onPressed: state == null ? null : () => live.act(UserAction.align),
+            icon: const Icon(Icons.explore),
+            label: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Text(
+                state?.aligned == true ? 'Line up again' : 'Line up the phones',
+              ),
             ),
           ),
           const SizedBox(height: 8),

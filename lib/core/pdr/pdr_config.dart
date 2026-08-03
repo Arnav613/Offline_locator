@@ -916,6 +916,28 @@ class HeadingConfig {
   /// correction, radians.
   final double correctedSigma;
 
+  /// One-sigma error in the alignment gesture itself, radians.
+  ///
+  /// This is a statement about people, not sensors: two users asked to hold
+  /// their phones the same way, by eye, at arm's length. 0.3 rad is about 17
+  /// degrees, which is deliberately humble — it keeps the arrow usable
+  /// immediately (it sits inside [HeadingTracker.isConfident]) while leaving the
+  /// walk-together fix something to improve on.
+  ///
+  /// It is also a floor. No amount of magnetometer agreement afterwards can
+  /// make the shared frame better than the gesture that defined it, because
+  /// every later correction is measured against that datum.
+  final double alignSigma;
+
+  /// Weight given to one differential magnetometer sample, per sample.
+  ///
+  /// Smaller than [magCorrectionGain] was, because this correction is only ever
+  /// undoing gyro drift — a slow, monotonic quantity — rather than chasing an
+  /// absolute reference. A large gain here would let spatial variation in the
+  /// venue's field masquerade as drift and drag the frame around as the user
+  /// walks past a steel column.
+  final double magDifferentialGain;
+
   /// Largest hard-iron offset, microtesla, at which the magnetometer is still
   /// believed at all. A sanity ceiling only — see [maxHardIronDriftUtPerSec],
   /// which is what actually decides this now.
@@ -1019,6 +1041,8 @@ class HeadingConfig {
     this.expectedDipRad = 0.50,
     this.dipToleranceRad = 0.35,
     this.correctedSigma = 0.15,
+    this.alignSigma = 0.30,
+    this.magDifferentialGain = 0.01,
     this.maxHardIronUt = 2000.0,
     this.maxHardIronDriftUtPerSec = 5.0,
     this.magBootstrapSamples = 5,

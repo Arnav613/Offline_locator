@@ -162,6 +162,13 @@ class EngineState {
   /// Whether a walk-together window is currently open.
   final bool walkingTogether;
 
+  /// Whether the pair have established a shared north by aligning their phones.
+  ///
+  /// Until they have, there is no common frame and the direction to the peer is
+  /// not merely uncertain but undefined, so the UI asks for the gesture rather
+  /// than drawing an arrow it cannot justify.
+  final bool aligned;
+
   /// Which measurement last corrected the relative filter, or null if none ever
   /// has. Surfaced so a sudden collapse of the uncertainty cone has a visible
   /// cause rather than looking like a glitch.
@@ -226,6 +233,7 @@ class EngineState {
     this.rendezvousProposed = false,
     this.rendezvousHeldFor,
     this.walkingTogether = false,
+    this.aligned = false,
     this.lastFusionUpdate,
     this.syncNudge = false,
     this.gpsComparison,
@@ -313,6 +321,7 @@ class EngineState {
     bool? rendezvousProposed,
     Duration? rendezvousHeldFor,
     bool? walkingTogether,
+    bool? aligned,
     FusionUpdate? lastFusionUpdate,
     bool? syncNudge,
     GpsComparison? gpsComparison,
@@ -357,6 +366,7 @@ class EngineState {
         rendezvousProposed: rendezvousProposed ?? this.rendezvousProposed,
         rendezvousHeldFor: rendezvousHeldFor ?? this.rendezvousHeldFor,
         walkingTogether: walkingTogether ?? this.walkingTogether,
+        aligned: aligned ?? this.aligned,
         lastFusionUpdate: lastFusionUpdate ?? this.lastFusionUpdate,
         syncNudge: syncNudge ?? this.syncNudge,
         gpsComparison: gpsComparison ?? this.gpsComparison,

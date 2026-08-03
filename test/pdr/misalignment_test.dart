@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:offline_location/core/engine.dart';
+import 'package:offline_location/core/events.dart';
 import 'package:offline_location/core/engine_config.dart';
 import 'package:offline_location/core/pdr/misalignment.dart';
 import 'package:offline_location/core/pdr/pdr_config.dart';
@@ -26,6 +27,33 @@ EngineConfig _config({bool enabled = true, bool axisResolved = true}) =>
     );
 
 /// Replays a synthetic walk through a full engine.
+/// Replays [events], declaring the heading frame known once there is an
+/// attitude to declare it against.
+///
+/// These fixtures used to get that from the magnetometer, which no longer
+/// establishes a frame at all. They are single-phone PDR regressions, so what
+/// they need is the frame the truth is written in — not the alignment gesture,
+/// which would rotate the estimate onto whatever direction the phone happened
+/// to be held in on the first sample and leave every bearing expectation below
+/// measuring that instead of the thing under test.
+///
+/// Passing the tracker its own current heading is what keeps the frame put: the
+/// offset starts at zero, so `heading` already reads the fixture's world
+/// bearing, and re-adopting it moves nothing while making it trusted.
+void _handleAligned(Engine engine, List<Event> events) {
+  var seeded = false;
+  for (final event in events) {
+    engine.handle(event);
+    if (!seeded && event is AttitudeEvent) {
+      final heading = engine.pdr.heading;
+      if (heading != null) {
+        seeded = true;
+        engine.pdr.applyAbsoluteHeading(heading, t: event.t);
+      }
+    }
+  }
+}
+
 ({Engine engine, Vec2 trueEnd}) _run(
   SyntheticConfig config, {
   bool enabled = true,
@@ -37,7 +65,7 @@ EngineConfig _config({bool enabled = true, bool axisResolved = true}) =>
     selfCapabilities: log.header.capabilities,
     config: _config(enabled: enabled, axisResolved: axisResolved),
   );
-  engine.handleAll(log.events);
+  _handleAligned(engine, log.events);
   return (engine: engine, trueEnd: truth.truePath.last);
 }
 

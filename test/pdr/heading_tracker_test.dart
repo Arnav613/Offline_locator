@@ -71,6 +71,14 @@ MagGateResult _feed(
   return result;
 }
 
+/// Aligns the tracker while the phone is physically at [heading], having first
+/// given it one field sample so the differential anchor can be captured.
+void _alignAt(HeadingTracker tracker, double heading, {int t = 0}) {
+  tracker.updateAttitude(AttitudeEvent(t, attitude: _attitudeFor(heading)));
+  tracker.updateMagnetometer(MagEvent(t, field: _fieldFor(heading)));
+  expect(tracker.alignToSharedNorth(t), isTrue);
+}
+
 void main() {
   // Every other test here drives the tracker through [_attitudeFor], so if that
   // helper and the tracker share a sign error they agree with each other and the
@@ -150,42 +158,131 @@ void main() {
   });
 
   group('magnetic gate', () {
-    test('accepts a clean Earth-like field and recovers the heading', () {
+    test('accepts a clean field without letting it define north', () {
+      // The gate is unchanged; what the accepted sample is *used for* is not.
+      // A clean Earth-like field is still recognised as clean, and still does
+      // not establish a heading, because north is defined by the alignment
+      // gesture and by nothing else.
+      //
+      // This is the whole point of the change: two phones metres apart measure
+      // different magnetic norths in a steel-framed room, so a frame anchored
+      // to each phone's own reading disagrees with its peer by exactly that
+      // difference.
       final tracker = HeadingTracker();
-      const heading = 0.9;
-      final result = _feed(tracker, heading, startMs: 0);
+      final result = _feed(tracker, 0.9, startMs: 0);
 
       expect(result, MagGateResult.accepted);
-      expect(tracker.heading, isNotNull);
-      expect(angleDiff(tracker.heading!, heading).abs(), lessThan(0.05));
-      expect(tracker.isConfident, isTrue);
+      expect(tracker.isAligned, isFalse);
+      expect(tracker.sigma, double.infinity,
+          reason: 'the offset is unknown, and unknown is not zero');
+      expect(tracker.isConfident, isFalse);
     });
 
-    test('recovers heading when the platform yaw origin is offset from north', () {
+    test('alignment defines north whatever the platform yaw origin is', () {
       // The case that matters and the one that is easy to miss. The platform's
       // gravity-aligned frame has an *arbitrary* yaw origin — that is the whole
-      // reason this class exists. When that origin happens to coincide with
-      // magnetic north the correction's sign is unobservable, so a sign error
-      // passes every test that does not set up an offset explicitly. It does not
-      // merely fail to correct: it doubles the error.
+      // reason this class exists. Alignment has to land on exactly zero for
+      // every one of them, because it is the two phones agreeing with each
+      // other that makes the shared frame, and an origin-dependent result would
+      // make it depend on which handset happened to boot facing which way.
       for (final originOffset in [0.0, 0.8, -1.4, 2.6]) {
         final tracker = HeadingTracker();
-        const trueHeading = 0.6;
-
-        for (var i = 0; i < 40; i++) {
-          final t = i * 50 * 1000;
-          // Platform reports heading in its own offset frame...
-          tracker.updateAttitude(AttitudeEvent(t,
-              attitude: _attitudeFor(trueHeading + originOffset)));
-          // ...while the magnetometer measures the real world field.
-          tracker.updateMagnetometer(
-              MagEvent(t, field: _fieldFor(trueHeading)));
-        }
+        _alignAt(tracker, originOffset);
 
         expect(tracker.heading, isNotNull, reason: 'offset $originOffset');
-        expect(angleDiff(tracker.heading!, trueHeading).abs(), lessThan(0.05),
+        expect(tracker.heading!.abs(), lessThan(1e-9),
             reason: 'origin offset $originOffset gave ${tracker.heading}');
+        expect(tracker.sigma, const HeadingConfig().alignSigma);
       }
+    });
+
+    test('a constant local distortion cannot drag the frame off the alignment', () {
+      // The failure this change exists to prevent, stated directly. Each phone
+      // stands in its own distorted field — here one pointing 0.5 rad away from
+      // where a clean field would — and must keep the north its user gave it.
+      // Anchoring to the reading instead would put the two local norths exactly
+      // that far apart while both phones reported confidence.
+      //
+      // A differential correction is blind to this because the distortion is
+      // present in the anchor and in every sample alike, so it cancels. Note
+      // the alignment happens *in* the distorted field, which is what makes
+      // that true — see the test below for the case where it is not.
+      final tracker = HeadingTracker();
+      tracker.updateAttitude(AttitudeEvent(0, attitude: _attitudeFor(0.0)));
+      tracker.updateMagnetometer(MagEvent(0, field: _fieldFor(0.5)));
+      expect(tracker.alignToSharedNorth(0), isTrue);
+
+      for (var i = 1; i <= 400; i++) {
+        final t = i * 50 * 1000;
+        tracker.updateAttitude(AttitudeEvent(t, attitude: _attitudeFor(0.0)));
+        tracker.updateMagnetometer(MagEvent(t, field: _fieldFor(0.5)));
+      }
+
+      expect(tracker.heading!.abs(), lessThan(0.05),
+          reason: 'the frame followed the field instead of the alignment');
+    });
+
+    test('a field that changes underfoot does move the frame, slowly', () {
+      // The known cost of the differential approach, recorded rather than
+      // wished away: it cannot tell a yaw origin that drifted from a field that
+      // changed, so walking from one magnetic environment into another is read
+      // as drift and partly followed.
+      //
+      // The mitigation is the gain, not the gate — a step this large is exactly
+      // what a steel column does, and it passes every stage of the gate because
+      // the field is clean, strong and steady in its new direction. What keeps
+      // it survivable is that 400 samples move the frame by a fraction of the
+      // change rather than all of it, leaving the user's own re-align as the
+      // authority.
+      final tracker = HeadingTracker();
+      tracker.updateAttitude(AttitudeEvent(0, attitude: _attitudeFor(0.0)));
+      tracker.updateMagnetometer(MagEvent(0, field: _fieldFor(0.0)));
+      expect(tracker.alignToSharedNorth(0), isTrue);
+
+      for (var i = 1; i <= 400; i++) {
+        final t = i * 50 * 1000;
+        tracker.updateAttitude(AttitudeEvent(t, attitude: _attitudeFor(0.0)));
+        tracker.updateMagnetometer(MagEvent(t, field: _fieldFor(0.5)));
+      }
+
+      // Followed, but not wholly, and in the direction the field moved.
+      expect(tracker.heading!, greaterThan(0.0));
+      expect(tracker.heading!, lessThan(0.5));
+    });
+
+    test('differential correction cancels a drifting yaw origin', () {
+      // What the magnetometer is still for. The phone and the field both hold
+      // still while the platform's yaw origin creeps by 0.4 rad over a minute;
+      // heading must stay put rather than follow it.
+      final tracker = HeadingTracker();
+      _alignAt(tracker, 0.0);
+
+      const totalDrift = 0.4;
+      const samples = 1200;
+      for (var i = 1; i <= samples; i++) {
+        final t = i * 50 * 1000;
+        final drifted = totalDrift * i / samples;
+        tracker.updateAttitude(AttitudeEvent(t, attitude: _attitudeFor(drifted)));
+        tracker.updateMagnetometer(MagEvent(t, field: _fieldFor(0.0)));
+      }
+
+      expect(tracker.heading!.abs(), lessThan(0.1),
+          reason: 'uncorrected this would sit at $totalDrift');
+    });
+
+    test('without the magnetometer the same drift goes uncorrected', () {
+      // The control for the test above: it is the magnetometer doing that work,
+      // not some accident of the fixture.
+      final tracker = HeadingTracker();
+      _alignAt(tracker, 0.0);
+
+      for (var i = 1; i <= 1200; i++) {
+        final t = i * 50 * 1000;
+        tracker.updateAttitude(
+            AttitudeEvent(t, attitude: _attitudeFor(0.4 * i / 1200)));
+      }
+
+      expect(angleDiff(tracker.heading!, 0.4).abs(), lessThan(1e-6));
     });
 
     test('rejects a speaker magnet on magnitude', () {
@@ -335,7 +432,7 @@ void main() {
   group('uncertainty', () {
     test('grows with time since the last correction', () {
       final tracker = HeadingTracker();
-      _feed(tracker, 0.5, startMs: 0);
+      _alignAt(tracker, 0.5);
       final afterFix = tracker.sigma;
 
       tracker.updateAttitude(
@@ -345,7 +442,7 @@ void main() {
 
     test('shrinks again on a fresh correction', () {
       final tracker = HeadingTracker();
-      _feed(tracker, 0.5, startMs: 0);
+      _alignAt(tracker, 0.5);
 
       tracker.updateAttitude(
           AttitudeEvent(120 * 1000 * 1000, attitude: _attitudeFor(0.5)));
@@ -355,17 +452,68 @@ void main() {
       expect(tracker.sigma, lessThan(drifted));
     });
 
+    test('never claims to beat the gesture that defined the frame', () {
+      // Every correction is measured against the alignment, so none of them can
+      // be better than it was. Letting sigma fall below that would report a
+      // shared frame more trustworthy than the two users' aim, which is the one
+      // error nothing downstream could detect.
+      final tracker = HeadingTracker();
+      _alignAt(tracker, 0.0);
+
+      for (var i = 1; i <= 2000; i++) {
+        final t = i * 50 * 1000;
+        tracker.updateAttitude(AttitudeEvent(t, attitude: _attitudeFor(0.0)));
+        tracker.updateMagnetometer(MagEvent(t, field: _fieldFor(0.0)));
+      }
+
+      expect(tracker.sigma, greaterThanOrEqualTo(const HeadingConfig().alignSigma));
+    });
+
     test('confidence eventually decays enough to suppress the arrow', () {
       // The UI must stop pointing confidently long before the estimate becomes
       // nonsense, because a wrong arrow costs more trust than an absent one.
       final tracker = HeadingTracker(
           config: const HeadingConfig(driftSigmaPerSecond: 0.02));
-      _feed(tracker, 0.5, startMs: 0);
+      _alignAt(tracker, 0.5);
       expect(tracker.isConfident, isTrue);
 
       tracker.updateAttitude(
           AttitudeEvent(300 * 1000 * 1000, attitude: _attitudeFor(0.5)));
       expect(tracker.isConfident, isFalse);
+    });
+  });
+
+  group('alignment', () {
+    test('is refused before any attitude exists', () {
+      // Reported rather than silently ignored: a user who believes they have
+      // aligned, and has not, is worse off than one told to try again.
+      final tracker = HeadingTracker();
+      expect(tracker.alignToSharedNorth(0), isFalse);
+      expect(tracker.isAligned, isFalse);
+      expect(tracker.heading, isNull);
+    });
+
+    test('survives the phone turning afterwards', () {
+      // The alignment calibrates the frame, so turning away from the aligned
+      // direction reports the turn rather than losing the datum.
+      final tracker = HeadingTracker();
+      _alignAt(tracker, 0.0);
+
+      tracker.updateAttitude(
+          AttitudeEvent(1000000, attitude: _attitudeFor(0.7)));
+      expect(angleDiff(tracker.heading!, 0.7).abs(), lessThan(1e-6));
+    });
+
+    test('re-aligning moves the frame to the new facing', () {
+      // The recovery path when drift has visibly won. The second gesture must
+      // replace the first outright rather than average with it.
+      final tracker = HeadingTracker();
+      _alignAt(tracker, 0.0);
+
+      tracker.updateAttitude(
+          AttitudeEvent(1000000, attitude: _attitudeFor(1.2)));
+      expect(tracker.alignToSharedNorth(1000000), isTrue);
+      expect(tracker.heading!.abs(), lessThan(1e-9));
     });
   });
 
