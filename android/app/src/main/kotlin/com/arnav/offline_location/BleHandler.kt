@@ -402,8 +402,7 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
             val device = result?.device ?: return
             // Present only once the scan response has been read, which is why
             // the ID lives there rather than in the advertisement itself.
-            val id = result.scanRecord
-                ?.getServiceData(ParcelUuid(SERVICE_UUID)) ?: ByteArray(0)
+            val id = peerId(result)
             emit(
                 mapOf(
                     "t" to now(), "e" to "discovered",
@@ -414,10 +413,40 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
             )
         }
 
+        /**
+         * Extracts the peer's ephemeral ID in whichever encoding its platform
+         * could manage.
+         *
+         * Android sends the ID as service data in the scan response. iOS cannot:
+         * `CBPeripheralManager` advertises only service UUIDs and a local name,
+         * so an iPhone sends the ID as hex in the name instead.
+         *
+         * Reading only service data meant an iPhone peer arrived with an empty
+         * ID, which fails authentication in Dart, so it was discarded as not
+         * ours and the two phones never connected.
+         */
+        private fun peerId(result: ScanResult): ByteArray {
+            val record = result.scanRecord ?: return ByteArray(0)
+            val serviceData = record.getServiceData(ParcelUuid(SERVICE_UUID))
+            if (serviceData != null && serviceData.isNotEmpty()) return serviceData
+            return hexToBytes(record.deviceName ?: "")
+        }
+
         override fun onScanFailed(errorCode: Int) {
             scanning = false
             emitError("scan-failed", "scan error $errorCode")
         }
+    }
+
+    /** Mirror of `BleHandler.hexToData` on iOS, which produces this hex. */
+    private fun hexToBytes(hex: String): ByteArray {
+        if (hex.isEmpty() || hex.length % 2 != 0) return ByteArray(0)
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {
+            val byte = hex.substring(i * 2, i * 2 + 2).toIntOrNull(16) ?: return ByteArray(0)
+            out[i] = byte.toByte()
+        }
+        return out
     }
 
     private fun stopScanning() {
