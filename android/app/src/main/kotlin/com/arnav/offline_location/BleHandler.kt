@@ -76,6 +76,12 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
         val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         private const val NANOS_PER_MICRO = 1000L
+
+        /** Requested ATT MTU. An optimisation; the peer may grant less. */
+        private const val GATT_MTU = 185
+
+        /** The MTU every BLE link starts at before any negotiation. */
+        private const val DEFAULT_MTU = 23
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -98,6 +104,17 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
 
     private var scanning = false
     private var advertising = false
+
+    /**
+     * The MTU actually in force, as opposed to the one asked for.
+     *
+     * "ready" used to report a hardcoded 185 whatever the peer granted, so a
+     * link that negotiated down to the 23-byte default logged and displayed 185.
+     * Nothing sizes packets from this — they fit the default by design — but a
+     * recorded value that is not the real one is worse than none when reading
+     * back an `.olog` to explain a bad session.
+     */
+    private var negotiatedMtu = DEFAULT_MTU
 
     // --- Flutter plumbing -----------------------------------------------------
 
@@ -462,6 +479,9 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
         // Android stacks, and we already know where the peer is.
         stopScanning()
         gatt?.close()
+        // Every link renegotiates from the default; carrying the previous
+        // link's value over would misreport the first moments of this one.
+        negotiatedMtu = DEFAULT_MTU
         emitPhase("connecting")
         gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
@@ -473,7 +493,24 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
                     // Ask for the bigger MTU before discovering services. The
                     // packet fits in the default 23-byte MTU by design, so this
                     // is an optimisation and never a precondition.
-                    try { g?.requestMtu(185) } catch (_: SecurityException) {}
+                    //
+                    // requestMtu returns false when the stack refuses to queue
+                    // the request. Service discovery used to be driven solely
+                    // from onMtuChanged, so a refusal meant that callback never
+                    // arrived, services were never discovered, and the link sat
+                    // in "connecting" until Dart's 10s timeout tore it down —
+                    // forever, on any stack that reliably refuses. Discovery is
+                    // therefore started directly whenever the request does not
+                    // take.
+                    val requested = try {
+                        g?.requestMtu(GATT_MTU) ?: false
+                    } catch (_: SecurityException) {
+                        false
+                    }
+                    if (!requested) {
+                        negotiatedMtu = DEFAULT_MTU
+                        try { g?.discoverServices() } catch (_: SecurityException) {}
+                    }
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     clientCharacteristic = null
@@ -485,10 +522,23 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
         }
 
         override fun onMtuChanged(g: BluetoothGatt?, mtu: Int, status: Int) {
+            // The negotiated value, not the requested one: the peer is free to
+            // grant less, and a refused request still lands here with the old
+            // MTU and a failure status.
+            negotiatedMtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else DEFAULT_MTU
             try { g?.discoverServices() } catch (_: SecurityException) {}
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt?, status: Int) {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                // Distinguished from a peer that genuinely lacks the service:
+                // discovery failing is a transport problem and worth retrying,
+                // and reporting it as "no service" sent the user hunting for
+                // the wrong fault.
+                emitError("discovery-failed", "Service discovery failed ($status)")
+                try { g?.disconnect() } catch (_: SecurityException) {}
+                return
+            }
             val characteristic = g?.getService(SERVICE_UUID)?.getCharacteristic(PACKET_UUID)
             if (characteristic == null) {
                 emitError("no-service", "Peer does not expose the link service")
@@ -507,7 +557,7 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
                         BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
                 }
             } catch (_: SecurityException) {}
-            emitPhase("ready", mtu = g.let { 185 }, role = "central")
+            emitPhase("ready", mtu = negotiatedMtu, role = "central")
         }
 
         // API 33+ delivers the value explicitly. Non-null parameters here are
