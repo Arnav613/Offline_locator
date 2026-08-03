@@ -574,6 +574,7 @@ class Engine {
         misalignmentOffset: pdr.misalignmentOffset,
         misalignmentConfidence: pdr.misalignmentConfidence,
         misalignmentActive: pdr.misalignmentActive,
+        misalignmentFast: pdr.misalignmentFast,
         carryChanges: pdr.carryChanges,
         magGate: pdr.lastMagGate,
         peer: _peer,

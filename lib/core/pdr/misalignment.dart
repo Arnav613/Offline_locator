@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import '../types.dart';
 import 'pdr_config.dart';
+import 'step_impulse.dart';
 import 'travel_direction.dart';
 
 /// Why the misalignment estimate was thrown away.
@@ -82,6 +83,25 @@ class MisalignmentEstimator {
     halfLife: config.carryChangeHalfLife,
   );
 
+  /// Seed estimate over a *different* input: the single-step braking impulses
+  /// from [StepImpulseDirection], which arrive from the first footfall instead of
+  /// after the spectral fit and its skew smoothing have both settled.
+  ///
+  /// Its only job is to cover the gap. [_long] overrides it the instant that one
+  /// converges, and everything downstream — the retroactive segment rotation in
+  /// [PdrEngine.position] above all — is unchanged, so a rough early answer is
+  /// still corrected in place once the good one lands.
+  ///
+  /// Accumulated at [_harmonic] rather than always directionally, so that
+  /// [offset] means the same thing whichever lane produced it. The impulse is
+  /// signed and would support harmonic 1 unconditionally; discarding that when
+  /// [MisalignmentConfig.directional] is off costs nothing and keeps one
+  /// quantity instead of two.
+  late final CircularAccumulator _fast = CircularAccumulator(
+    harmonic: _harmonic,
+    halfLife: config.fastHalfLife,
+  );
+
   MisalignmentEstimator({MisalignmentConfig? config})
       : config = config ?? const MisalignmentConfig();
 
@@ -125,7 +145,16 @@ class MisalignmentEstimator {
   ///
   /// It survived the mirrored frame this pipeline ran in until then, because a
   /// reflection negates both bearings and leaves their difference alone.
-  double? get offset => _long.mean;
+  ///
+  /// Falls back to the seed lane while the long accumulator has not converged.
+  /// When neither is confident this still reports the long mean, because it is a
+  /// *report* — [PdrEngine] consults [isConfident] before acting on it, and a
+  /// recording can be scored against the number well before it is trusted.
+  double? get offset {
+    if (_longConfident) return _long.mean;
+    if (_fastConfident) return _fast.mean;
+    return _long.mean;
+  }
 
   /// Resultant length of the accumulated axis, in [0, 1]. This is the
   /// confidence: how far the samples agreed, independent of how many arrived.
@@ -133,13 +162,30 @@ class MisalignmentEstimator {
 
   int get sampleCount => _long.count;
 
-  /// Whether the estimate is settled enough to steer displacement. Independent
-  /// of [MisalignmentConfig.enabled], which is the separate question of whether
-  /// it is *allowed* to.
-  bool get isConfident =>
+  /// The seed lane's own numbers, so the debug screen can show which of the two
+  /// is steering and a replay can tell a fast answer from a converged one.
+  double get fastConfidence => _fast.concentration;
+  int get fastSampleCount => _fast.count;
+
+  /// Whether the seed lane is currently the thing steering displacement — that
+  /// is, an answer exists but the long accumulator has not yet produced it.
+  bool get usingFastLane => !_longConfident && _fastConfident;
+
+  bool get _longConfident =>
       _long.mean != null &&
       _long.count >= config.minSamples &&
       _long.concentration >= config.minConfidence;
+
+  bool get _fastConfident =>
+      config.fastEnabled &&
+      _fast.mean != null &&
+      _fast.count >= config.fastMinSamples &&
+      _fast.concentration >= config.fastMinConfidence;
+
+  /// Whether the estimate is settled enough to steer displacement. Independent
+  /// of [MisalignmentConfig.enabled], which is the separate question of whether
+  /// it is *allowed* to.
+  bool get isConfident => _longConfident || _fastConfident;
 
   /// Number of times the carry has been judged to have changed, and why the last
   /// one fired. Surfaced because a session full of these is the signal that the
@@ -152,8 +198,17 @@ class MisalignmentEstimator {
   /// Heading sigma to charge while the estimate is not usable, or null when it
   /// is. Widens the confidence cone during reconvergence instead of letting the
   /// estimate continue at full confidence on a heading known to be uncorrected.
-  double? get unconvergedSigma =>
-      isConfident ? null : config.unconvergedSigmaRad;
+  ///
+  /// Three states, not two. A seed-lane answer is steering on as few as
+  /// [MisalignmentConfig.fastMinSamples] samples, so it is charged
+  /// [MisalignmentConfig.fastSigmaRad] rather than nothing — better than an
+  /// uncorrected heading, and nowhere near a converged one. Returning null there
+  /// would let two steps open the same cone as two hundred.
+  double? get unconvergedSigma {
+    if (_longConfident) return null;
+    if (_fastConfident) return config.fastSigmaRad;
+    return config.unconvergedSigmaRad;
+  }
 
   /// Feeds the attitude, which is what carry changes are detected from.
   ///
@@ -219,6 +274,7 @@ class MisalignmentEstimator {
     if (t > _now) _now = t;
     _long.decayTo(t);
     _short.decayTo(t);
+    _fast.decayTo(t);
 
     // The forward bearing is taken from the estimate, not from the caller's
     // instantaneous one, so that both sides of the difference are averaged over
@@ -251,6 +307,43 @@ class MisalignmentEstimator {
     _short.add(sample, weight: travel.coherence, t: t);
 
     _checkStatisticalChange(t);
+    return true;
+  }
+
+  /// Feeds one step's braking-impulse direction into the seed lane. Returns
+  /// whether the sample was used.
+  ///
+  /// Separate from [addStep] because the two describe the same quantity from
+  /// genuinely different evidence, and mixing them into one accumulator would be
+  /// the wrong structure: the impulse is available immediately and individually
+  /// poor, the spectral axis arrives late and is individually good, and averaging
+  /// them together would produce something both late *and* poor. Kept apart, the
+  /// good one simply takes over — see [offset].
+  ///
+  /// The difference formed here is identical to the one in [addStep], and must
+  /// stay that way. Both bearings are in the platform reference frame, so the
+  /// arbitrary yaw origin cancels and what is left is the angle to add to the
+  /// device heading to recover the travel heading. See the derivation on
+  /// [offset]; getting this sign wrong reverses the correction rather than
+  /// weakening it.
+  bool addImpulse({
+    required ImpulseEstimate? impulse,
+    required double? deviceForwardBearing,
+    required Micros t,
+  }) {
+    if (!config.fastEnabled) return false;
+    if (t > _now) _now = t;
+    _fast.decayTo(t);
+
+    if (impulse == null || deviceForwardBearing == null) return false;
+
+    // The instantaneous forward bearing, not the window-averaged one [addStep]
+    // uses. That pairing exists because a six-second axis differenced against a
+    // single instant loses four fifths of its concentration — but this estimate
+    // *is* a single instant, roughly 200 ms wide, so the instantaneous bearing is
+    // the correctly matched one here and the averaged one would be the mismatch.
+    final sample = wrapPi(impulse.referenceBearing - deviceForwardBearing);
+    _fast.add(sample, weight: impulse.coherence, t: t);
     return true;
   }
 
@@ -295,6 +388,13 @@ class MisalignmentEstimator {
     _long.reset();
     _shiftedAt = null;
 
+    // The seed lane always goes, on either trigger. Everything in it describes
+    // the carry that has just ended, and unlike the short window it is allowed to
+    // steer on its own — so keeping it would mean actively correcting by the old
+    // offset during precisely the interval the change was declared to end. It
+    // refills from the next two footfalls, which is the entire reason it exists.
+    _fast.reset();
+
     // The short window is deliberately kept: it holds the samples describing the
     // *new* carry, which is a head start on reconverging rather than something
     // to discard. On an orientation trigger it is stale too, so it goes.
@@ -317,6 +417,7 @@ class MisalignmentEstimator {
   void reset() {
     _long.reset();
     _short.reset();
+    _fast.reset();
     _carryGravity = null;
     _shiftedAt = null;
     _now = 0;

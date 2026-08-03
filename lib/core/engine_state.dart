@@ -82,6 +82,15 @@ class EngineState {
   /// has not yet converged.
   final bool misalignmentActive;
 
+  /// Whether the offset currently steering came from the single-step braking
+  /// impulse rather than from the converged spectral estimate.
+  ///
+  /// Read alongside [misalignmentActive], not instead of it. Active-and-fast is
+  /// a correction standing on as few as two footfalls — genuinely better than
+  /// none, and not the same claim as a settled one. It is reported so that a
+  /// replay can attribute a bearing error to the lane that produced it.
+  final bool misalignmentFast;
+
   /// How many times the phone is judged to have been moved to a new carry.
   ///
   /// Worth surfacing on its own: a session full of these is a user fiddling with
@@ -200,6 +209,7 @@ class EngineState {
     this.misalignmentOffset,
     this.misalignmentConfidence = 0,
     this.misalignmentActive = false,
+    this.misalignmentFast = false,
     this.carryChanges = 0,
     this.magGate = MagGateResult.noAttitude,
     this.peer,
@@ -285,6 +295,7 @@ class EngineState {
     double? misalignmentOffset,
     double? misalignmentConfidence,
     bool? misalignmentActive,
+    bool? misalignmentFast,
     int? carryChanges,
     MagGateResult? magGate,
     PeerState? peer,
@@ -328,6 +339,7 @@ class EngineState {
         misalignmentConfidence:
             misalignmentConfidence ?? this.misalignmentConfidence,
         misalignmentActive: misalignmentActive ?? this.misalignmentActive,
+        misalignmentFast: misalignmentFast ?? this.misalignmentFast,
         carryChanges: carryChanges ?? this.carryChanges,
         magGate: magGate ?? this.magGate,
         peer: peer ?? this.peer,

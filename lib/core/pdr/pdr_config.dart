@@ -23,6 +23,7 @@ class PdrConfig {
   final HeadingConfig heading;
   final TravelDirectionConfig travel;
   final MisalignmentConfig misalignment;
+  final StepImpulseConfig stepImpulse;
 
   const PdrConfig({
     this.stepDetector = const StepDetectorConfig(),
@@ -31,6 +32,7 @@ class PdrConfig {
     this.heading = const HeadingConfig(),
     this.travel = const TravelDirectionConfig(),
     this.misalignment = const MisalignmentConfig(),
+    this.stepImpulse = const StepImpulseConfig(),
   });
 }
 
@@ -246,6 +248,83 @@ class MisalignmentConfig {
   /// is known to be missing a correction.
   final double unconvergedSigmaRad;
 
+  /// Whether the single-step seed from [StepImpulseDirection] may stand in for
+  /// the long accumulator while that one is still converging.
+  ///
+  /// The switch exists so a recorded log can be replayed both ways without
+  /// touching code, which is the only way to tell whether an answer that arrives
+  /// in three steps is better than no answer for forty. Off, this whole subsystem
+  /// is inert and the estimator behaves exactly as it did before it existed.
+  final bool fastEnabled;
+
+  /// Half-life of the seed accumulator.
+  ///
+  /// This is the constant that decides whether the lane is safe, and the reason
+  /// is not the one it was first set for. It was 4 s on the argument that a seed
+  /// should forget quickly; what 4 s actually did was let a two-or-three-step
+  /// transient — a corner, a turnaround, a scuffed step — dominate the window and
+  /// steer on it.
+  ///
+  /// MEASURED 2026-08-03. RMS of the offset the lane actually steered with,
+  /// against a truth of zero, over the six known-carry logs. `first` is the
+  /// median step number at which the lane first engaged:
+  ///
+  ///     halfLife  worst  mean  first  |  015738 020115 020312 20-east 16-min testing-1
+  ///        4 s      82    35     4    |    23     10     11     22      63     82
+  ///        8 s      91    35     4    |    20      9      8     19      62     91
+  ///     **12 s**    64    24     4    |    20      8      7     18      64     26
+  ///       20 s      66    24     4    |    19      8      6     17      66     27
+  ///       30 s      62    23     4    |    20      7      6     17      62     27
+  ///
+  /// `testing-1` — the back-and-forth walk this repository already keeps as its
+  /// hard case, see [TravelDirectionConfig.minSkewAgreement] — goes from 82
+  /// degrees to 26 across that change. Its *raw* per-step samples were never the
+  /// problem: they read +15 degrees at r=0.34. The 82 was entirely the four-second
+  /// window believing a handful of turnaround steps.
+  ///
+  /// **Lengthening it costs nothing in latency**, which is the non-obvious part
+  /// and the reason 12 s is affordable at all. Engagement is gated by
+  /// [fastMinSamples], not by the half-life, so the median first engagement stays
+  /// at step 4 in every row. Past 12 s the table flattens; the shortest window
+  /// that has stopped improving is the one to take, because it is also the one
+  /// that reacts fastest to a genuine change of carry.
+  final Duration fastHalfLife;
+
+  /// Samples and concentration the seed lane needs before it may steer.
+  ///
+  /// [fastMinSamples] is the number the whole feature turns on. Two steps that
+  /// agree on a direction is genuinely weak evidence, and it is accepted anyway
+  /// because the alternative on offer is not a better estimate, it is *no*
+  /// correction at all for another forty steps — during which displacement is
+  /// accumulating along a heading known to be wrong.
+  ///
+  /// MEASURED 2026-08-03: raising it buys nothing and costs latency. At the 4 s
+  /// half-life it was first swept under, worst-case steering error was 99, 100,
+  /// 102, 102, 102 degrees for 2, 3, 4, 5, 6 samples while the median first
+  /// engagement went 4, 5, 6, 9, 11. The safety it looks like it should buy comes
+  /// from [fastHalfLife] instead, which buys it without the latency.
+  ///
+  /// **[fastMinConfidence] is a much weaker gate than it looks and must not be
+  /// leaned on.** Concentration is biased hard upward at small n — two samples 60
+  /// degrees apart still score 0.87, and under pure noise the expected resultant
+  /// is about `0.886/sqrt(n)`, so at n=2 a threshold below 0.63 rejects nothing
+  /// at all. MEASURED at the 4 s half-life, raising it 0.55 -> 0.70 -> 0.80 made
+  /// the worst case *worse* — 99 -> 119 -> 157 degrees — because a tighter gate
+  /// selects for runs of samples that agree strongly with each other, and a
+  /// confidently reversed window is exactly that. 0.55 is kept as a floor against
+  /// outright scatter and nothing more is asked of it.
+  final int fastMinSamples;
+  final double fastMinConfidence;
+
+  /// Heading sigma charged while the seed lane is the only thing steering,
+  /// radians.
+  ///
+  /// Between [unconvergedSigmaRad] and nothing, because that is honestly where
+  /// the knowledge sits: better than no correction, much worse than a converged
+  /// one. Charging zero here would be the real error — it would let a two-sample
+  /// estimate open the same tight confidence cone as a two-hundred-sample one.
+  final double fastSigmaRad;
+
   const MisalignmentConfig({
     this.enabled = true,
     this.axisResolved = true,
@@ -260,6 +339,91 @@ class MisalignmentConfig {
     this.carryChangeMinSamples = 12,
     this.carryChangeHalfLife = const Duration(seconds: 12),
     this.unconvergedSigmaRad = 0.7,
+    this.fastEnabled = true,
+    this.fastHalfLife = const Duration(seconds: 12),
+    this.fastMinSamples = 2,
+    this.fastMinConfidence = 0.55,
+    this.fastSigmaRad = 0.35,
+  });
+}
+
+/// Tunables for the single-step travel direction seed.
+///
+/// The window placement is MEASURED; the three rejection thresholds are not and
+/// say so individually. Sized from a 1.75 steps/s cadence, which gives a 571 ms
+/// gait cycle and roughly 340 ms of stance.
+///
+/// MEASURED 2026-08-03 over the six logs whose true carry angle is known — five
+/// hand-carried forward walks plus the 16-minute walk, all truth 0. Reported
+/// carry from the raw per-step samples, as `mean degrees / concentration`:
+///
+///     lead  lag | worst |  015738     020115     020312     20-east    16-min     testing-1
+///        0   80 |  176  |  -169/0.07  -141/0.07    +8/0.27   -51/0.18  -176/0.09  -115/0.03
+///        0  140 |  141  |  -141/0.02   -20/0.03    +6/0.31   -34/0.30   -69/0.02   -20/0.01
+///       60  140 |   16  |    +8/0.54    +7/0.55    +5/0.74    -6/0.66    +7/0.35   +16/0.26
+///     **120  140** |   15  |  +13/0.55    +7/0.58    +5/0.63    +2/0.53    +6/0.41   +15/0.34
+///      120  340 |   19  |  +12/0.55    +7/0.56    +4/0.63    -2/0.55    +5/0.41   +19/0.32
+///
+/// Two things worth taking from that table.
+///
+/// **The window must open before the peak.** At `lead = 0` the answer is not
+/// merely noisier, it is wrong by 140 to 176 degrees with the concentration
+/// collapsed to 0.02-0.09 — the estimator is reading push-off instead of
+/// braking and reporting the reverse. That is the failure this whole subsystem
+/// is most exposed to, and it is a 60 ms difference away.
+///
+/// **This is where the sign convention was verified.** Not against the synthetic
+/// fixture, which cannot settle it: `SyntheticWalk._imuAt` authors the surge as
+/// the quadrature of the vertical bounce, so its braking phase is a modelling
+/// choice rather than a measurement, and agreeing with it would prove nothing.
+/// The claim rests on the five forward walks reading within 13 degrees of zero
+/// and `walking-backwards-test-2` reading -179 against a truth of 180.
+class StepImpulseConfig {
+  /// How much horizontal history is retained, which must comfortably exceed the
+  /// braking window plus the delay between a step's acceleration peak and the
+  /// detector confirming it. [StepDetector] arms on the rising edge and confirms
+  /// on the way back down through the mean, so that delay is a good fraction of
+  /// a step.
+  final Duration bufferWindow;
+
+  /// The braking window, measured from [Step.t] — the acceleration peak, which is
+  /// the moment the foot lands.
+  ///
+  /// Asymmetric because the event is. Braking begins at contact and runs through
+  /// roughly the first half of stance, so the window reaches further forwards
+  /// than back. It must end well before push-off: that pushes the *other* way,
+  /// and a window long enough to include both averages them towards the zero they
+  /// sum to over a full cycle.
+  final Duration brakingLead;
+  final Duration brakingLag;
+
+  /// Samples required in the buffer overall, and inside the braking window, before
+  /// a bearing is computed. At 100 Hz the window holds about 20.
+  final int minSamples;
+  final int minWindowSamples;
+
+  /// Smallest DC-removed impulse worth a bearing, m/s^2.
+  ///
+  /// A stationary phone still produces a direction from sensor noise, and that
+  /// direction is confidently meaningless. This is the floor that refuses it.
+  final double minImpulseMs2;
+
+  /// Resultant length the braking-window samples must reach, in [0, 1].
+  ///
+  /// Same shape of quantity as [TravelDirectionConfig.minCoherence] and the same
+  /// purpose — refuse a window whose samples point every which way — but computed
+  /// over a handful of samples rather than a transform, so it is much the noisier
+  /// of the two and set correspondingly higher.
+  final double minCoherence;
+
+  const StepImpulseConfig({
+    this.bufferWindow = const Duration(milliseconds: 1000),
+    this.brakingLead = const Duration(milliseconds: 120),
+    this.brakingLag = const Duration(milliseconds: 140),
+    this.minSamples = 32,
+    this.minWindowSamples = 8,
+    this.minImpulseMs2 = 0.30,
+    this.minCoherence = 0.50,
   });
 }
 
@@ -753,17 +917,78 @@ class HeadingConfig {
   final double correctedSigma;
 
   /// Largest hard-iron offset, microtesla, at which the magnetometer is still
-  /// believed at all.
+  /// believed at all. A sanity ceiling only — see [maxHardIronDriftUtPerSec],
+  /// which is what actually decides this now.
   ///
-  /// Earth's field runs 25-65 uT and a handset's own permanent offset is
-  /// normally well under 100. Above this there is a magnet attached to or
-  /// travelling with the phone — a magnetic case, a mount plate, or a smartwatch
-  /// on the hand holding it — and the "corrected" reading is the difference of
-  /// two much larger numbers, so its direction carries no information.
+  /// RAISED 2026-08-03 from 200.0, and the reasoning behind the old value was
+  /// wrong in a specific way worth recording. It read a large reported bias as
+  /// proof of a magnet riding with the phone, and refused outright. But on this
+  /// handset the stock compass app works correctly while the reported bias sits
+  /// at 630 uT, and those two facts are only compatible one way: Android's
+  /// `TYPE_MAGNETIC_FIELD_UNCALIBRATED` reports the platform's *estimated*
+  /// hard-iron offset, the compass consumes the calibrated sensor, and a large
+  /// factory-stored offset therefore shows up here while affecting nothing the
+  /// user can see. A large bias is not evidence of a magnet. **A bias that
+  /// moves** is.
   ///
-  /// 200 uT sits far above any real handset and far below the 613 uT MEASURED
-  /// on 2026-08-01 with a smartwatch present.
+  /// The cost of the old reading was total: 100% of samples refused as
+  /// `deviceMagnet` on every recording ever taken, over four days, so heading ran
+  /// open-loop with `_offsetSigma` pinned at infinity and no absolute reference
+  /// was ever applied.
+  ///
+  /// 2000 uT still refuses a reading that is simply broken, which is all a
+  /// magnitude test can honestly claim to do.
   final double maxHardIronUt;
+
+  /// How fast the reported hard-iron bias may change, microtesla per second,
+  /// before the field is treated as contaminated by something moving.
+  ///
+  /// This is the test that replaced the magnitude cap, and it is the one that
+  /// matches the physics. A bias frozen in the body frame is either the handset's
+  /// own offset or a platform calibration artefact; either way the platform has
+  /// already learned it and subtracting it leaves something usable. A bias that
+  /// *moves* is a source changing its geometry relative to the phone — a
+  /// wrist-worn magnet on a swinging arm being the case that motivated the
+  /// original gate — and a hard-iron estimator cannot track that at all, so the
+  /// remainder is garbage no matter how large or small it is.
+  ///
+  /// MEASURED 2026-08-02/03 across seven logs: within-recording `bias.z` spread
+  /// is 0.00 to 0.09 uT, i.e. frozen to the resolution of the sensor, while
+  /// between sessions it creeps 611.8 to 619.9 uT over 90 minutes — about
+  /// 0.0015 uT/s, consistent with thermal drift. 5.0 uT/s sits three orders of
+  /// magnitude above that and far below anything a moving magnet would produce.
+  final double maxHardIronDriftUtPerSec;
+
+  /// Accepted samples that must agree before the *first* absolute fix is adopted,
+  /// and the circular concentration they must reach.
+  ///
+  /// Without this, the first sample to clear the gate sets the frame outright —
+  /// `_offsetSigma` starts at infinity, so there is nothing for it to be averaged
+  /// against and it is taken whole. That is the right behaviour when the gate is
+  /// trustworthy and a dangerous one in a venue full of speaker magnets, where a
+  /// single plausible-looking sample can arrive between two hostile ones and take
+  /// the entire heading with it.
+  ///
+  /// Requiring a handful that agree costs a few seconds of a walk and removes the
+  /// failure entirely. The buffer is discarded and refilled if they disagree, so a
+  /// hostile room simply never bootstraps rather than bootstrapping wrongly.
+  final int magBootstrapSamples;
+  final double magBootstrapConcentration;
+
+  /// Floor on the heading sigma a magnetometer correction may drive the estimate
+  /// down to, radians.
+  ///
+  /// The magnetometer is deliberately a weak vote. It is the only absolute
+  /// reference available while the venue is indoors, and it is also the sensor
+  /// most likely to be confidently wrong there, so it is allowed to bound gyro
+  /// drift and not allowed to claim precision. 0.25 rad is about 14 degrees;
+  /// `EngineState.headingConfident` admits anything under 0.6, so the arrow still
+  /// shows — it simply never narrows on magnetometer evidence alone.
+  ///
+  /// Note this floors [correctedSigma] in practice. The two are kept separate so
+  /// that a future absolute source that *is* trustworthy — a GPS course fix, a UWB
+  /// bearing — can still use the tighter value.
+  final double magFloorSigma;
 
   // [expectedDipRad] set 2026-08-02 from the geomagnetic model for Mumbai
   // (~19.1N, 72.9E): inclination about 28.5 degrees, so 0.50 rad. The previous
@@ -794,6 +1019,10 @@ class HeadingConfig {
     this.expectedDipRad = 0.50,
     this.dipToleranceRad = 0.35,
     this.correctedSigma = 0.15,
-    this.maxHardIronUt = 200.0,
+    this.maxHardIronUt = 2000.0,
+    this.maxHardIronDriftUtPerSec = 5.0,
+    this.magBootstrapSamples = 5,
+    this.magBootstrapConcentration = 0.8,
+    this.magFloorSigma = 0.25,
   });
 }

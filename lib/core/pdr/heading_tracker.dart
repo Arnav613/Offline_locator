@@ -25,14 +25,25 @@ enum MagGateResult {
   /// No attitude yet, so the reading cannot be placed in the world.
   noAttitude,
 
-  /// A magnet is attached to, or riding along with, the device.
+  /// A magnetic source is *moving* relative to the device.
   ///
-  /// Distinct from [badMagnitude], which is about the field *after* the
-  /// platform's hard-iron estimate has been removed. This fires on the size of
-  /// the estimate itself: when the platform is subtracting hundreds of
-  /// microtesla, the sensor is operating far from its calibrated range and the
-  /// remainder is not Earth's field with noise on it — it is the difference of
-  /// two large numbers, and its direction is meaningless.
+  /// Distinct from [badMagnitude], which is about the field after the platform's
+  /// hard-iron estimate has been removed. This fires on the behaviour of the
+  /// estimate itself.
+  ///
+  /// **Changed meaning 2026-08-03.** It used to fire on the estimate's *size*, on
+  /// the reasoning that a large offset means a magnet is riding along and the
+  /// remainder is the difference of two large numbers. That refused 100% of
+  /// samples on every recording ever taken, and it was the wrong test: this
+  /// handset reports a 630 uT bias while its stock compass works correctly,
+  /// which is what a large factory-stored offset in the *uncalibrated* sensor
+  /// stream looks like. Size alone cannot tell that apart from a magnet.
+  ///
+  /// Movement can. A hard-iron estimator can subtract a fixed offset and cannot
+  /// track a source whose geometry keeps changing — a wrist-worn magnet on a
+  /// swinging arm being the original motivating case. So the test is now on
+  /// [HeadingConfig.maxHardIronDriftUtPerSec], with the old magnitude check
+  /// demoted to a sanity ceiling.
   deviceMagnet,
 }
 
@@ -83,6 +94,15 @@ class HeadingTracker {
   Vec3? _lastField;
   Micros? _stableSince;
   MagGateResult _lastGate = MagGateResult.noAttitude;
+
+  /// Previous hard-iron estimate and when it arrived, for the drift test that
+  /// replaced the magnitude cap. See [MagGateResult.deviceMagnet].
+  Vec3? _lastBias;
+  Micros? _lastBiasTime;
+
+  /// Candidate offsets waiting to agree with each other before the very first
+  /// absolute fix is adopted. See [HeadingConfig.magBootstrapSamples].
+  final List<double> _bootstrap = [];
 
   int _accepted = 0;
   int _evaluated = 0;
@@ -185,28 +205,48 @@ class HeadingTracker {
     final attitude = _attitude;
     if (attitude == null) return MagGateResult.noAttitude;
 
-    // Stage 0: is there a magnet riding along with the phone?
+    // Stage 0: is a magnetic source *moving* relative to the phone?
     //
     // MEASURED 2026-08-01: a smartwatch worn on the hand holding the phone put a
-    // 613 uT offset on the body z axis — fourteen times Earth's field — constant
-    // to +-3 uT for fifteen minutes, because hand and wrist held a fixed
-    // geometry. The platform's hard-iron estimator learned it and subtracted it,
-    // and the remainder looked plausible often enough that roughly 7% of samples
-    // passed the later stages. Those acceptances were confidently wrong: they
-    // set the heading offset and made the readout claim confidence on a field
-    // that was mostly wristwatch.
+    // 613 uT offset on the body z axis — fourteen times Earth's field. Worse than
+    // its size, in normal use the source moves: phone pocketed, watch on a
+    // swinging wrist. A hard-iron estimator cannot track that at all, so the
+    // remainder is not Earth's field with noise on it and its direction carries
+    // no information.
     //
-    // Refusing outright is the honest answer. A wrong arrow the user trusts is
-    // far worse than no arrow, and it is also recoverable information: the UI can
-    // say "something magnetic is next to your phone" instead of silently lying.
+    // This used to be a test on the *size* of the offset, and that was wrong. It
+    // refused every sample of every recording for four days, and the same 630 uT
+    // reading coexists with a stock compass app that works — the signature of a
+    // large factory offset in the uncalibrated stream, not of a magnet. What
+    // separates the two cases is whether the offset holds still.
     //
-    // Worse still in normal use — phone pocketed, watch on a swinging wrist —
-    // the source *moves*, which a hard-iron estimator cannot track at all.
+    // MEASURED 2026-08-02/03 over seven logs: within-recording spread on bias.z
+    // is 0.00-0.09 uT, and the between-session creep is about 0.0015 uT/s, which
+    // is thermal. Both sit far under the threshold; a swinging wrist would not.
     final bias = e.bias;
-    if (bias != null && bias.norm > config.maxHardIronUt) {
-      _lastField = field;
-      _stableSince = null;
-      return MagGateResult.deviceMagnet;
+    if (bias != null) {
+      final previous = _lastBias;
+      final previousAt = _lastBiasTime;
+      _lastBias = bias;
+      _lastBiasTime = e.t;
+
+      // Sanity ceiling only. A reading this far out is broken rather than
+      // merely offset, and no amount of stability makes it meaningful.
+      if (bias.norm > config.maxHardIronUt) {
+        _lastField = field;
+        _stableSince = null;
+        return MagGateResult.deviceMagnet;
+      }
+
+      if (previous != null && previousAt != null && e.t > previousAt) {
+        final dt = (e.t - previousAt) / kMicrosPerSecond;
+        final drift = (bias - previous).norm / dt;
+        if (drift > config.maxHardIronDriftUtPerSec) {
+          _lastField = field;
+          _stableSince = null;
+          return MagGateResult.deviceMagnet;
+        }
+      }
     }
 
     // Stage 1: is the field strength even plausibly Earth's?
@@ -276,16 +316,45 @@ class HeadingTracker {
     final targetOffset = wrapPi(-northBearing);
     final error = angleDiff(targetOffset, _offset);
 
+    // Never tighter than this, whichever path taken. The magnetometer is allowed
+    // to bound gyro drift and not to claim precision, because indoors it is both
+    // the only absolute reference available and the sensor most likely to be
+    // confidently wrong. See [HeadingConfig.magFloorSigma].
+    final floor = math.max(config.correctedSigma, config.magFloorSigma);
+
     if (!_offsetSigma.isFinite) {
-      // First usable fix: adopt it outright rather than creeping toward it from
-      // an arbitrary zero.
-      _offset = targetOffset;
-      _offsetSigma = config.correctedSigma;
+      // First usable fix. There is nothing to average against — sigma is
+      // infinite — so whatever is adopted here becomes the frame outright, and
+      // adopting a single sample was a real hazard: in a venue full of speaker
+      // magnets one plausible reading can arrive between two hostile ones and
+      // take the entire heading with it.
+      //
+      // So a handful have to agree first. Note these are *offsets*, not raw
+      // north bearings: turning the phone moves the field and the yaw origin
+      // together, so this quantity holds still while the user walks in circles,
+      // and scatter in it really is disagreement rather than motion.
+      _bootstrap.add(targetOffset);
+      if (_bootstrap.length < config.magBootstrapSamples) return;
+
+      if (circularConcentration(_bootstrap) < config.magBootstrapConcentration) {
+        // Slide rather than clear, so the test is "the last N agreed" and a room
+        // that settles can still bootstrap. A room that never settles never does,
+        // which is the intended outcome.
+        _bootstrap.removeAt(0);
+        return;
+      }
+
+      final agreed = circularMean(_bootstrap);
+      _bootstrap.clear();
+      if (agreed == null) return;
+
+      _offset = agreed;
+      _offsetSigma = floor;
     } else {
       _offset = wrapPi(_offset + config.magCorrectionGain * error);
       // Shrink toward, never below, the accuracy a single indoor fix deserves.
       _offsetSigma = math.max(
-        config.correctedSigma,
+        floor,
         _offsetSigma * (1 - config.magCorrectionGain),
       );
     }
@@ -330,6 +399,9 @@ class HeadingTracker {
     _lastField = null;
     _stableSince = null;
     _lastGate = MagGateResult.noAttitude;
+    _lastBias = null;
+    _lastBiasTime = null;
+    _bootstrap.clear();
     _accepted = 0;
     _evaluated = 0;
   }

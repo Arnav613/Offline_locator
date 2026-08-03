@@ -8,6 +8,7 @@ import 'misalignment.dart';
 import 'motion_classifier.dart';
 import 'pdr_config.dart';
 import 'step_detector.dart';
+import 'step_impulse.dart';
 import 'step_length.dart';
 import 'travel_direction.dart';
 
@@ -65,8 +66,10 @@ class PdrEngine {
   late final StepLengthEstimator _stepLength;
   late final TravelDirectionEstimator _travel;
   late final MisalignmentEstimator _misalignment;
+  late final StepImpulseDirection _impulse;
 
   TravelEstimate? _lastTravel;
+  ImpulseEstimate? _lastImpulse;
 
   /// Position at the start of the current carry, and displacement accumulated
   /// since, summed along *device* heading with no carry correction applied.
@@ -116,6 +119,7 @@ class PdrEngine {
     _stepLength = StepLengthEstimator(config: this.config.stepLength);
     _travel = TravelDirectionEstimator(config: this.config.travel);
     _misalignment = MisalignmentEstimator(config: this.config.misalignment);
+    _impulse = StepImpulseDirection(config: this.config.stepImpulse);
   }
 
   /// Current position: the segment start plus the raw displacement since,
@@ -181,6 +185,21 @@ class PdrEngine {
   int get misalignmentSampleCount => _misalignment.sampleCount;
   bool get misalignmentConverged => _misalignment.isConfident;
 
+  /// Whether the offset currently steering displacement came from the
+  /// single-step seed rather than from the converged spectral estimate.
+  ///
+  /// Worth surfacing rather than hiding behind [misalignmentConverged], because
+  /// the two are not the same claim: a seed answer is steering on as few as two
+  /// footfalls, and a replay that cannot tell them apart cannot attribute a
+  /// bearing error to either.
+  bool get misalignmentFast => _misalignment.usingFastLane;
+  double get misalignmentFastConfidence => _misalignment.fastConfidence;
+  int get misalignmentFastSampleCount => _misalignment.fastSampleCount;
+
+  /// Travel direction implied by the most recent footfall's braking impulse, for
+  /// the debug screen and for scoring the seed against the converged estimate.
+  ImpulseEstimate? get lastImpulse => _lastImpulse;
+
   /// Coherent samples discarded because the sway and surge axes were too close
   /// in size to tell apart. Read alongside [misalignmentSampleCount]: a session
   /// where this dominates is one where the principal-axis method has nothing to
@@ -241,6 +260,7 @@ class PdrEngine {
     final step = _detector.update(e);
     _classifier.updateAccel(accelStd: _detector.accelStdDev, t: e.t);
     _travel.update(e, _heading.attitude);
+    _impulse.update(e, _heading.attitude);
 
     if (step == null) return null;
 
@@ -266,6 +286,12 @@ class PdrEngine {
         ? null
         : TravelDirectionEstimator.deviceForwardBearing(attitude);
     _lastTravel = _travel.estimate(deviceForwardBearing: deviceForward);
+
+    // The same question asked of this one footfall alone. Answers from the first
+    // step instead of the fortieth, and worse when it does; see
+    // [StepImpulseDirection] for why the two are kept as separate estimates
+    // rather than blended into one.
+    _lastImpulse = _impulse.onStep(step);
 
     final headingAtStep = _heading.heading;
     _classifier.addStep(step, heading: headingAtStep);
@@ -295,6 +321,16 @@ class PdrEngine {
       final positionBefore = position;
       _misalignment.addStep(
         travel: _lastTravel,
+        deviceForwardBearing: deviceForward,
+        t: step.t,
+      );
+      // Inside the same gate, and for the same reason. A dance window is often
+      // perfectly coherent and still is not travel — feeding one in is what fired
+      // a spurious carry change on seed 99 and pushed closure from 3.25 m to
+      // 7.43 m. The seed lane is if anything more exposed to that than the long
+      // one, because it can steer on two samples.
+      _misalignment.addImpulse(
+        impulse: _lastImpulse,
         deviceForwardBearing: deviceForward,
         t: step.t,
       );
@@ -450,7 +486,9 @@ class PdrEngine {
     _stepLength.reset();
     _travel.reset();
     _misalignment.reset();
+    _impulse.reset();
     _lastTravel = null;
+    _lastImpulse = null;
     _segmentStart = Vec2.zero;
     _rawSegment = Vec2.zero;
     _positionVariance = 0;
