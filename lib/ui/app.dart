@@ -108,6 +108,18 @@ class _FlowState extends State<_Flow> {
     });
   }
 
+  /// Persists something the running session learnt about itself.
+  ///
+  /// Deliberately does not rebuild the radar. The learnt value is read when the
+  /// engine is *constructed*, so it takes effect on the next session rather than
+  /// mid-flight — swapping a filter's measurement model out from under it in the
+  /// middle of a night is not worth the two decibels it would buy.
+  Future<void> _onSessionUpdated(PairedSession session) async {
+    await _store.save(session);
+    if (!mounted) return;
+    _session = session;
+  }
+
   Future<void> _onEnd() async {
     await _store.clear();
     if (!mounted) return;
@@ -143,6 +155,7 @@ class _FlowState extends State<_Flow> {
           session: _session!,
           onEnd: _onEnd,
           onOpenDebug: kDebugMode ? _openDebug : null,
+          onSessionUpdated: _onSessionUpdated,
         ),
     };
   }

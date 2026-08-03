@@ -1014,6 +1014,27 @@ class _LinkCard extends StatelessWidget {
         ),
         ('reconnects', '${link?.reconnects ?? 0}'),
         ('rssi', state?.rssi == null ? '—' : '${state!.rssi} dBm'),
+        (
+          'rssi smoothed',
+          state?.bleRssiSmoothed == null
+              ? '—'
+              : '${state!.bleRssiSmoothed!.toStringAsFixed(0)} dBm'
+                  '  (spread ${state!.bleRssiSpreadDb?.toStringAsFixed(1) ?? '—'} dB)',
+        ),
+        (
+          // Null most of the time, and that is the gate working rather than a
+          // fault: an unstable window is refused rather than averaged.
+          'ble range',
+          state?.bleRangeM == null
+              ? '— (refused)'
+              : '${state!.bleRangeM!.toStringAsFixed(1)} m'
+                  '  ±${state!.bleRangeSigmaM!.toStringAsFixed(1)}',
+        ),
+        (
+          'ble updates',
+          '${state?.stats.bleRangeUpdates ?? 0} applied'
+              ', ${state?.stats.autoTogetherResets ?? 0} auto-reset',
+        ),
         if (peer != null) ...[
           (
             'peer position',

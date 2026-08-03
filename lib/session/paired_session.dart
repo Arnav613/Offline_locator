@@ -1,8 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import '../ble/ephemeral_id.dart';
 import '../core/engine_config.dart';
+import '../core/fusion/ble_range.dart';
+import '../core/fusion/fusion_config.dart';
 import '../core/pdr/pdr_config.dart';
 import '../platform/log_store.dart';
 
@@ -79,6 +82,123 @@ class StepCalibration {
       'over ${distanceM.toStringAsFixed(0)}m)';
 }
 
+
+/// What this pair of phones' radios do at arm's length.
+///
+/// Kept with the pairing rather than with the phone, unlike [StepCalibration],
+/// because it describes the *pair*: it folds both antennas, both transmit powers
+/// and both cases into one number, and carrying it over to a different peer
+/// would be carrying over the wrong half of it. A stride belongs to a person; a
+/// reference level belongs to a couple of handsets facing each other.
+///
+/// Learned rather than configured because there is nothing to configure it from.
+/// The reference varies by 10-15 dB across handsets, which through the path-loss
+/// curve is a factor of two to three in distance, so an uncalibrated pair does
+/// not read imprecisely — it reads wrong by a scale factor, consistently, in a
+/// way no amount of smoothing will reveal.
+class BleRangeCalibration {
+  /// Smoothed signal strength observed while the phones were known to be
+  /// together, dBm. This is the `P0` in the path-loss model.
+  final double refRssiDbm;
+
+  /// Spread across the observations folded in, dB. Feeds
+  /// [BleRangeConfig.rssiSigmaDb], so a pair whose readings scatter widely get
+  /// wider distance estimates rather than confident wrong ones.
+  final double sigmaDb;
+
+  /// How many confirmed rendezvous have contributed.
+  final int samples;
+
+  /// Wall clock, and legitimately so — see [PairedSession.pairedAt].
+  final DateTime measuredAt;
+
+  const BleRangeCalibration({
+    required this.refRssiDbm,
+    required this.sigmaDb,
+    required this.samples,
+    required this.measuredAt,
+  });
+
+  /// Observations below this and the reference is one reading of one moment,
+  /// which is as likely to describe how the phone was being held as how the
+  /// radios perform. Three is not many; it is enough for a wild one to show up
+  /// in [sigmaDb] rather than to *be* the answer.
+  static const int minUsefulSamples = 3;
+
+  /// Widest the learned reference is allowed to stray from the built-in default.
+  ///
+  /// A guard against the failure this whole mechanism could otherwise cause. If
+  /// the collection path ever fires on a pair who are not actually together, the
+  /// reference learns a level from that distance and every subsequent estimate
+  /// is scaled by the error — silently, and in the direction that makes the next
+  /// false detection more likely. Clamping keeps a bad observation from being
+  /// worse than no calibration at all.
+  static const double maxDeviationDb = 20.0;
+
+  bool get isUsable => samples >= minUsefulSamples;
+
+  /// Folds one more observation in as a running mean and spread.
+  ///
+  /// Deliberately unweighted rather than exponentially weighted: the reference
+  /// is a property of two handsets and does not drift over a night, so a later
+  /// observation is not better evidence than an earlier one — it is simply more
+  /// of it.
+  BleRangeCalibration merge(double rssiDbm, {DateTime? at}) {
+    final defaultRef = const BleRangeConfig().refRssiDbm;
+    final clamped = rssiDbm.clamp(
+      defaultRef - maxDeviationDb,
+      defaultRef + maxDeviationDb,
+    );
+    final n = samples + 1;
+    final mean = refRssiDbm + (clamped - refRssiDbm) / n;
+    // Mean absolute deviation about the running mean, which is enough for a
+    // sigma that will only ever be read to the nearest dB and avoids carrying a
+    // second accumulator for the sum of squares.
+    final spread = (sigmaDb * samples + (clamped - mean).abs()) / n;
+    return BleRangeCalibration(
+      refRssiDbm: mean,
+      sigmaDb: spread,
+      samples: n,
+      measuredAt: at ?? DateTime.now(),
+    );
+  }
+
+  /// The first observation for a pair that has none.
+  static BleRangeCalibration first(double rssiDbm, {DateTime? at}) {
+    final defaultRef = const BleRangeConfig().refRssiDbm;
+    return BleRangeCalibration(
+      refRssiDbm: rssiDbm.clamp(
+        defaultRef - maxDeviationDb,
+        defaultRef + maxDeviationDb,
+      ),
+      sigmaDb: 0,
+      samples: 1,
+      measuredAt: at ?? DateTime.now(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'refRssiDbm': refRssiDbm,
+        'sigmaDb': sigmaDb,
+        'samples': samples,
+        'measuredAtMs': measuredAt.millisecondsSinceEpoch,
+      };
+
+  static BleRangeCalibration fromJson(Map<String, dynamic> j) =>
+      BleRangeCalibration(
+        refRssiDbm: (j['refRssiDbm'] as num).toDouble(),
+        sigmaDb: (j['sigmaDb'] as num).toDouble(),
+        samples: (j['samples'] as num).toInt(),
+        measuredAt:
+            DateTime.fromMillisecondsSinceEpoch(j['measuredAtMs'] as int),
+      );
+
+  @override
+  String toString() =>
+      'BleRangeCalibration(${refRssiDbm.toStringAsFixed(1)} dBm @ 1 m '
+      '+/- ${sigmaDb.toStringAsFixed(1)}, n=$samples)';
+}
+
 /// A pairing with one other phone: the shared secret, who it belongs to, and
 /// when it stops being valid.
 ///
@@ -112,6 +232,9 @@ class PairedSession {
   /// This phone's own step-length calibration, if a walk has solved one.
   final StepCalibration? calibration;
 
+  /// What these two radios do at arm's length, learned from confirmed meetups.
+  final BleRangeCalibration? bleCalibration;
+
   static const Duration defaultLifetime = Duration(hours: 12);
 
   const PairedSession({
@@ -120,6 +243,7 @@ class PairedSession {
     this.peerName = 'your friend',
     this.lifetime = defaultLifetime,
     this.calibration,
+    this.bleCalibration,
   });
 
   DateTime get expiresAt => pairedAt.add(lifetime);
@@ -144,17 +268,33 @@ class PairedSession {
   /// the day it was written and stops tracking the config file it came from.
   EngineConfig engineConfig() {
     final c = calibration;
-    if (c == null || !c.isUsable) return const EngineConfig();
+    final b = bleCalibration;
+    if (c == null && b == null) return const EngineConfig();
     return EngineConfig(
-      pdr: PdrConfig(
-        stepLength: StepLengthConfig(
-          weinbergK: c.weinbergK,
-          // The measured spread, not the uncalibrated guess. This is what
-          // narrows the confidence cone after a good walk, and widening it back
-          // out would make the calibration invisible to the user.
-          gainSigma: c.gainSigma,
-        ),
-      ),
+      pdr: c == null || !c.isUsable
+          ? const PdrConfig()
+          : PdrConfig(
+              stepLength: StepLengthConfig(
+                weinbergK: c.weinbergK,
+                // The measured spread, not the uncalibrated guess. This is what
+                // narrows the confidence cone after a good walk, and widening it
+                // back out would make the calibration invisible to the user.
+                gainSigma: c.gainSigma,
+              ),
+            ),
+      fusion: b == null || !b.isUsable
+          ? const FusionConfig()
+          : FusionConfig(
+              bleRange: BleRangeConfig(
+                refRssiDbm: b.refRssiDbm,
+                // Floored, not taken raw. A pair whose three observations
+                // happened to agree exactly have not proved the radio is
+                // repeatable to zero dB — they have proved three samples is not
+                // many — and a sigma of zero would let signal strength out-vote
+                // every other measurement in the filter.
+                rssiSigmaDb: math.max(b.sigmaDb, 3.0),
+              ),
+            ),
     );
   }
 
@@ -162,6 +302,7 @@ class PairedSession {
     String? peerName,
     Duration? lifetime,
     StepCalibration? calibration,
+    BleRangeCalibration? bleCalibration,
   }) =>
       PairedSession(
         key: key,
@@ -169,6 +310,7 @@ class PairedSession {
         peerName: peerName ?? this.peerName,
         lifetime: lifetime ?? this.lifetime,
         calibration: calibration ?? this.calibration,
+        bleCalibration: bleCalibration ?? this.bleCalibration,
       );
 
   Map<String, dynamic> toJson() => {
@@ -178,6 +320,7 @@ class PairedSession {
         'pairedAtMs': pairedAt.millisecondsSinceEpoch,
         'lifetimeMs': lifetime.inMilliseconds,
         if (calibration != null) 'calibration': calibration!.toJson(),
+        if (bleCalibration != null) 'bleCalibration': bleCalibration!.toJson(),
       };
 
   static PairedSession fromJson(Map<String, dynamic> j) => PairedSession(
@@ -189,6 +332,13 @@ class PairedSession {
             ? null
             : StepCalibration.fromJson(
                 (j['calibration'] as Map).cast<String, dynamic>()),
+        // Absent from every session file written before this existed, which is
+        // why it is read with a null guard rather than a schema bump: an old
+        // pairing should keep working and simply learn its reference again.
+        bleCalibration: j['bleCalibration'] == null
+            ? null
+            : BleRangeCalibration.fromJson(
+                (j['bleCalibration'] as Map).cast<String, dynamic>()),
       );
 
   /// Redacted on purpose. A session key that reaches a log line is a session key

@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'ble_range.dart';
+
 /// Tunables for the relative filter.
 ///
 /// Same provenance rule as [PdrConfig]: every constant says what measured it, or
@@ -132,6 +134,46 @@ class FusionConfig {
   /// has no right to be.
   final double minPeerHopSigmaM;
 
+  // --- BLE signal strength --------------------------------------------------
+
+  /// How a signal strength becomes a distance and a sigma. See [BleRangeConfig].
+  final BleRangeConfig bleRange;
+
+  /// Floor on the sigma of a BLE proximity update, metres.
+  ///
+  /// The same arm's-length argument as [rendezvousSigmaM], and the same value.
+  /// Two phones reading a sub-metre range are in the same hands or the same
+  /// pocket, and a filter told the separation is *exactly* zero starts
+  /// attributing the residual it cannot explain to frame offset instead.
+  final double bleProximityMinSigmaM;
+
+  /// Slack on the one-sided gate in [RelativeEkf.updateBleRange], metres.
+  ///
+  /// RSSI error is one-sided in the physical sense — bodies, pockets, walls and
+  /// antenna orientation only ever *attenuate* — so a reading that says the peer
+  /// is further away than the filter believes carries almost no information,
+  /// while one that says nearer is hard to fake. The update is therefore allowed
+  /// to pull the pair together freely and to push them apart only within this
+  /// slack, which exists so that a pair genuinely walking apart is not
+  /// permanently pinned by a stale belief.
+  final double bleInnovationToleranceM;
+
+  /// How many sigma of disagreement between a BLE reading and the current belief
+  /// are tolerated before the reading is discarded.
+  ///
+  /// This is what makes an *automatic* correction safe. Every other measurement
+  /// in the system has either a user behind it or an internal consistency check;
+  /// signal strength has neither, so it is the one input that has to prove it is
+  /// not contradicting everything else before it is believed.
+  ///
+  /// Note the gate widens as the filter loses confidence, which is the correct
+  /// behaviour and also its main limitation: a filter that has drifted badly has
+  /// a large [positionSigmaM] and will accept the correction, but a filter that
+  /// is *confidently* wrong will refuse it. That case is what the manual
+  /// "We're together" button is for — it bypasses the gate, because a human
+  /// asserting the two phones are touching outranks the filter.
+  final double bleGateSigmas;
+
   const FusionConfig({
     this.initialPositionSigmaM = 1000.0,
     this.initialFrameSigmaRad = math.pi,
@@ -145,5 +187,9 @@ class FusionConfig {
     this.minBearingDistanceM = 1.0,
     this.peerHopMaxSeconds = 10.0,
     this.minPeerHopSigmaM = 0.1,
+    this.bleRange = const BleRangeConfig(),
+    this.bleProximityMinSigmaM = 0.5,
+    this.bleInnovationToleranceM = 1.0,
+    this.bleGateSigmas = 5.0,
   });
 }

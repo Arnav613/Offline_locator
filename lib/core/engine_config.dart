@@ -100,6 +100,22 @@ class EngineConfig {
   /// rate — are solved over.
   final Duration gpsFitWindow;
 
+  /// Whether signal strength may act as a range measurement at all.
+  ///
+  /// A kill switch rather than a preference. RSSI is the only input to the
+  /// filter with neither an internal consistency check nor a user behind it, so
+  /// if it ever turns out to be doing more harm than good in the field, this
+  /// takes it out without unpicking the fusion — with it false, the engine
+  /// produces exactly the state it produced before any of this existed.
+  final bool bleRangingEnabled;
+
+  /// Whether the pair being together resets the estimate without a tap.
+  ///
+  /// The detector's conditions are unchanged either way; this decides only
+  /// whether satisfying them applies the reset or merely offers it. Off, the
+  /// app behaves as it always has — it proposes, and waits.
+  final bool autoRendezvousEnabled;
+
   const EngineConfig({
     this.pdr = const PdrConfig(),
     this.fusion = const FusionConfig(),
@@ -109,6 +125,8 @@ class EngineConfig {
     this.rendezvousRssiThreshold = -45,
     this.rendezvousStillDuration = const Duration(seconds: 5),
     this.rendezvousReArmInterval = const Duration(minutes: 1),
+    this.bleRangingEnabled = true,
+    this.autoRendezvousEnabled = true,
     this.syncNudgeSigmaM = 15.0,
     // Set 2026-08-02 from the geomagnetic model for Mumbai (~19.1N, 72.9E):
     // total field about 45 uT. The previous 48 uT is a northern-European value,

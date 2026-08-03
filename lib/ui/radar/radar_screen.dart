@@ -4,6 +4,7 @@ import '../../ble/ble_transport.dart';
 import '../../ble/channel_transport.dart';
 import '../../core/engine_state.dart';
 import '../../core/model.dart';
+import '../../core/types.dart';
 import '../../session/live_session.dart';
 import '../../session/paired_session.dart';
 import '../../uwb/channel_uwb_transport.dart';
@@ -25,11 +26,20 @@ class RadarScreen extends StatefulWidget {
   /// Opens the developer screen. Null in release builds, where there is none.
   final VoidCallback? onOpenDebug;
 
+  /// Called when the session has learnt something worth keeping across launches.
+  ///
+  /// At present that is only the radios' reference level, which is observed
+  /// during a session rather than during a setup step — there is no screen that
+  /// could ask for it, because the measurement *is* the pair standing together,
+  /// which is a thing that happens on the radar screen or nowhere.
+  final ValueChanged<PairedSession>? onSessionUpdated;
+
   const RadarScreen({
     super.key,
     required this.session,
     required this.onEnd,
     this.onOpenDebug,
+    this.onSessionUpdated,
   });
 
   @override
@@ -64,8 +74,34 @@ class _RadarScreenState extends State<RadarScreen> {
     }
   }
 
+  /// The observation already folded into the stored calibration, so the same
+  /// meetup is not counted once per rebuild.
+  Micros? _lastCalibrationObservation;
+
   void _onChange() {
+    _maybeLearnReferenceLevel();
     if (mounted) setState(() {});
+  }
+
+  /// Folds a confirmed meetup's signal strength into the pair's calibration.
+  ///
+  /// The engine records the observation and refuses to store it — it has no
+  /// clock and no filesystem by contract — so the writing happens here, where
+  /// both the pairing and the store are already in hand.
+  void _maybeLearnReferenceLevel() {
+    final engine = _live.engine;
+    if (engine == null) return;
+    final t = engine.calibrationObservationTime;
+    final dbm = engine.calibrationObservationDbm;
+    if (t == null || dbm == null || t == _lastCalibrationObservation) return;
+    _lastCalibrationObservation = t;
+
+    final existing = widget.session.bleCalibration;
+    widget.onSessionUpdated?.call(widget.session.copyWith(
+      bleCalibration: existing == null
+          ? BleRangeCalibration.first(dbm)
+          : existing.merge(dbm),
+    ));
   }
 
   @override
@@ -314,6 +350,13 @@ class _Distance extends StatelessWidget {
     if (d == null) {
       return Text('— m',
           style: theme.textTheme.displayMedium?.copyWith(color: theme.hintColor));
+    }
+    if (readout.together) {
+      // Not "0 m". The number is correct and reads as a failure — the one
+      // moment the app has actually succeeded is the worst moment to show
+      // someone a zero.
+      return Text('Together',
+          style: theme.textTheme.displayMedium?.copyWith(color: colour));
     }
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,

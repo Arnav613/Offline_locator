@@ -9,6 +9,7 @@ import 'dart:math' as math;
 import 'engine_config.dart';
 import 'engine_state.dart';
 import 'events.dart';
+import 'fusion/ble_range.dart';
 import 'fusion/relative_ekf.dart';
 import 'fusion/rendezvous.dart';
 import 'model.dart';
@@ -55,6 +56,9 @@ class Engine {
   /// Watches for the pair being in the same place. Proposes; never applies.
   late final RendezvousDetector rendezvous;
 
+  /// Turns the link's signal strength into a distance, when it is willing to.
+  late final BleRangeEstimator bleRange;
+
   Engine({
     EngineConfig? config,
     required this.selfCapabilities,
@@ -75,6 +79,7 @@ class Engine {
       stillDuration: this.config.rendezvousStillDuration,
       reArmInterval: this.config.rendezvousReArmInterval,
     );
+    bleRange = BleRangeEstimator(config: this.config.fusion.bleRange);
   }
 
   // --- Time -----------------------------------------------------------------
@@ -123,6 +128,15 @@ class Engine {
   // --- Relative estimate ----------------------------------------------------
 
   double? _relativeAltitudeM;
+
+  /// The last distance signal strength was willing to state, or null.
+  BleRange? _lastBleRange;
+
+  /// When the pair were last declared together without anyone tapping anything.
+  Micros? _lastAutoTogether;
+
+  int _autoTogetherCount = 0;
+  int _bleRangeApplied = 0;
 
   /// The peer's last packet, kept so the *change* between packets can be taken.
   ///
@@ -324,9 +338,38 @@ class Engine {
 
   void _onLink(LinkEvent e) {
     _linkState = e.state;
-    if (e.rssi != null) _rssi = e.rssi;
-    if (e.state == LinkState.disconnected) _rssi = null;
+    if (e.rssi != null) {
+      _rssi = e.rssi;
+      _onRssi(e.t, e.rssi!);
+    }
+    if (e.state == LinkState.disconnected) {
+      _rssi = null;
+      // A fresh connection is a fresh channel — possibly different frequencies,
+      // certainly a different moment — and averaging across the gap would blend
+      // two of them into a distance that describes neither.
+      bleRange.reset();
+      _lastBleRange = null;
+    }
     _updateRendezvousDetector();
+  }
+
+  /// One signal-strength sample from the link.
+  ///
+  /// The estimator decides whether the sample says anything about distance at
+  /// all; most of the time, in a moving pair, it does not, and this does
+  /// nothing. When it does, the filter's own gates decide whether to believe it
+  /// — see [RelativeEkf.updateBleRange], which carries the argument for why
+  /// signal strength is allowed to pull the pair together far more readily than
+  /// it is allowed to push them apart.
+  void _onRssi(Micros t, int rssi) {
+    if (!config.bleRangingEnabled) return;
+    final r = bleRange.add(t, rssi);
+    _lastBleRange = r;
+    if (r == null) return;
+    if (fusion.updateBleRange(r.t, r.rangeM,
+        sigmaM: r.sigmaM, gateSigmas: config.fusion.bleGateSigmas)) {
+      _bleRangeApplied++;
+    }
   }
 
   void _onPeerPacket(PeerPacketEvent e) {
@@ -436,6 +479,49 @@ class Engine {
       self: _motionState,
       peer: _peer?.motionState ?? MotionState.unknown,
     );
+
+    if (rendezvous.proposed && config.autoRendezvousEnabled) {
+      _applyAutoTogether(_now);
+    }
+  }
+
+  /// The pair have found each other and the app can say so without being asked.
+  ///
+  /// The detector's own gate has already been satisfied: linked, both phones
+  /// still, and a signal strength only reachable at arm's length, held
+  /// continuously for [EngineConfig.rendezvousStillDuration]. What is added here
+  /// is everything that makes an *unattended* correction defensible, since
+  /// [_applyRendezvous] has a human behind it and this does not:
+  ///
+  ///   * The smoothing window must be stable, so the strong reading is a
+  ///     sustained channel rather than one lucky reflection.
+  ///   * The correction goes through [RelativeEkf.updateBleRange] rather than
+  ///     [RelativeEkf.updateRendezvous], which subjects it to the innovation
+  ///     gate. A filter that confidently disagrees wins, and the user still has
+  ///     the button for when the filter is confidently wrong.
+  ///
+  /// Note the correction is applied **exactly once**, by exactly one of those
+  /// two methods. Applying both would fold one measurement into the covariance
+  /// twice and leave the filter more certain than the evidence allows.
+  void _applyAutoTogether(Micros t) {
+    if (!config.bleRangingEnabled) return;
+    if (!bleRange.stable) return;
+
+    final applied = fusion.updateBleRange(
+      t,
+      0.0,
+      sigmaM: config.fusion.rendezvousSigmaM,
+      gateSigmas: config.fusion.bleGateSigmas,
+    );
+    if (!applied) return;
+
+    _lastRendezvous = t;
+    _lastAutoTogether = t;
+    _autoTogetherCount++;
+    _relativeAltitudeM = 0;
+    // Clears the proposal and starts the re-arm interval, so the pair standing
+    // around after a reset are not reset — or prompted — every two seconds.
+    rendezvous.accepted(t);
   }
 
   void _onUserAction(UserActionEvent e) {
@@ -495,6 +581,40 @@ class Engine {
     fusion.updateRendezvous(t);
     rendezvous.accepted(t);
     _relativeAltitudeM = 0;
+    _observeCalibration(t);
+  }
+
+  /// The smoothed signal strength at the last confirmed meetup, dBm, or null.
+  ///
+  /// The engine records this and never stores it, because a calibration is a
+  /// file and the engine is forbidden one — see the class comment. `LiveSession`
+  /// watches [calibrationObservationTime] and does the persisting.
+  double? get calibrationObservationDbm => _calibrationObservationDbm;
+  Micros? get calibrationObservationTime => _calibrationObservationTime;
+
+  double? _calibrationObservationDbm;
+  Micros? _calibrationObservationTime;
+
+  /// Records what the radio was reading at a meetup the *user* confirmed.
+  ///
+  /// Called only from [_applyRendezvous], never from [_applyAutoTogether], and
+  /// the asymmetry is the whole point. The automatic path decides the phones are
+  /// together partly *because* of the reference level; learning a new reference
+  /// from that decision closes a loop with no external input in it, and a loop
+  /// like that does not stay where it started — each slightly-wrong reference
+  /// makes the next detection slightly wronger, in the direction that makes
+  /// detections easier. A human tapping the button is the outside evidence that
+  /// breaks the loop.
+  ///
+  /// The window must be stable for the same reason it must be stable to produce
+  /// a range at all: a reference learned from a bouncing channel is a reference
+  /// learned from one arbitrary sample of it.
+  void _observeCalibration(Micros t) {
+    if (!bleRange.stable) return;
+    final smoothed = bleRange.smoothedRssiDbm;
+    if (smoothed == null) return;
+    _calibrationObservationDbm = smoothed;
+    _calibrationObservationTime = t;
   }
 
   /// Opens the window over which the two trajectories should be parallel.
@@ -623,6 +743,11 @@ class Engine {
         rssi: _rssi,
         lastRendezvous: _lastRendezvous,
         rendezvousProposed: rendezvous.proposed,
+        lastAutoTogether: _lastAutoTogether,
+        bleRangeM: _lastBleRange?.rangeM,
+        bleRangeSigmaM: _lastBleRange?.sigmaM,
+        bleRssiSmoothed: bleRange.smoothedRssiDbm,
+        bleRssiSpreadDb: bleRange.spreadDb,
         rendezvousHeldFor: rendezvous.heldFor(_now),
         walkingTogether: _walkTogetherOpen,
         aligned: isAligned,
@@ -646,6 +771,8 @@ class Engine {
           largestImuGap: _largestImuGap,
           rendezvousResets: fusion.rendezvousCount,
           walkTogetherFixes: fusion.walkTogetherCount,
+          bleRangeUpdates: _bleRangeApplied,
+          autoTogetherResets: _autoTogetherCount,
           peerDiscontinuities: _peerDiscontinuities,
         ),
       );

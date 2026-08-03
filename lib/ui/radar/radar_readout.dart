@@ -51,6 +51,16 @@ class RadarReadout {
   /// barometer.
   final double? relativeAltitudeM;
 
+  /// The two phones are close enough that the separation is not the number the
+  /// user wants any more.
+  ///
+  /// A distance of "0 m" is technically what the filter says and is a poor thing
+  /// to show someone standing next to the person they were looking for: it reads
+  /// like a failure state rather than an arrival. It is also the moment the
+  /// arrow stops meaning anything, since a bearing over half a metre of
+  /// separation is noise pointed confidently.
+  final bool together;
+
   const RadarReadout({
     required this.relativeBearing,
     required this.coneHalfAngle,
@@ -60,7 +70,16 @@ class RadarReadout {
     required this.pointing,
     required this.caption,
     this.relativeAltitudeM,
+    this.together = false,
   });
+
+  /// Separation below which the pair have arrived rather than being 1 m apart.
+  ///
+  /// Matches [FusionConfig.rendezvousSigmaM]: that is the sigma a rendezvous
+  /// asserts precisely because two people who have found each other are an
+  /// arm's length apart and not co-located, so it is the same distance at which
+  /// a number stops being useful.
+  static const double togetherM = 0.5;
 
   /// Past this, the wedge covers so much of the room that calling it a
   /// direction is a stretch. 60° either side of the arrow is a third of a turn.
@@ -74,9 +93,13 @@ class RadarReadout {
         bearing == null ? null : wrapPi(bearing - state.selfHeading);
     final cone = state.uncertaintyConeRad;
 
+    final distance = state.distanceM;
+    final together = !stale && distance != null && distance <= togetherM;
+
     final pointing = relative != null &&
         state.headingConfident &&
-        cone < maxUsefulConeRad;
+        cone < maxUsefulConeRad &&
+        !together;
 
     return RadarReadout(
       relativeBearing: relative,
@@ -85,8 +108,10 @@ class RadarReadout {
       sigmaM: state.relativeSigmaM,
       stale: stale,
       pointing: pointing,
-      caption: _caption(state, peerName, stale: stale, cone: cone),
+      caption: _caption(state, peerName,
+          stale: stale, cone: cone, together: together),
       relativeAltitudeM: state.relativeAltitudeM,
+      together: together,
     );
   }
 
@@ -95,7 +120,13 @@ class RadarReadout {
     String name, {
     required bool stale,
     required double cone,
+    required bool together,
   }) {
+    if (together) {
+      return state.lastAutoTogether != null
+          ? 'You have found each other. Drift has been reset.'
+          : 'You have found each other.';
+    }
     if (state.relativePosition == null) {
       return state.linkState == LinkState.connected
           ? 'Connected. Waiting for $name\'s first position.'

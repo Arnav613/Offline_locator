@@ -208,5 +208,46 @@ void main() {
         expect(RadarReadout.formatAge(const Duration(hours: 2)), '2h');
       });
     });
+
+    group('having found each other', () {
+      test('says so instead of showing a zero', () {
+        final r = RadarReadout.from(
+          _good(relativePosition: const Vec2(0.2, 0.1)),
+          peerName: 'Arnav',
+        );
+        expect(r.together, isTrue);
+        expect(r.caption, contains('found each other'));
+      });
+
+      test('stops pointing, because half a metre has no direction', () {
+        final r = RadarReadout.from(
+          _good(relativePosition: const Vec2(0.2, 0.1)),
+          peerName: 'Arnav',
+        );
+        expect(r.pointing, isFalse,
+            reason: 'an arrow drawn over an arm\'s length is noise aimed '
+                'confidently, and it is aimed at someone standing right there');
+      });
+
+      test('is not claimed from a stale estimate', () {
+        final r = RadarReadout.from(
+          _good(
+            relativePosition: const Vec2(0.2, 0.1),
+            tier: RangingTier.stale,
+          ),
+          peerName: 'Arnav',
+        );
+        expect(r.together, isFalse,
+            reason: 'a remembered zero is where they were, not where they are');
+      });
+
+      test('is not claimed a couple of metres out', () {
+        final r = RadarReadout.from(
+          _good(relativePosition: const Vec2(0, 2)),
+          peerName: 'Arnav',
+        );
+        expect(r.together, isFalse);
+      });
+    });
   });
 }

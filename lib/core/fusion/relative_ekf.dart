@@ -18,6 +18,12 @@ enum FusionUpdate {
 
   /// UWB bearing.
   uwbAzimuth,
+
+  /// A distance inferred from BLE signal strength.
+  bleRange,
+
+  /// BLE signal strength at touching distance, applied as a position reset.
+  bleProximity,
 }
 
 /// The 3-state relative filter: where the peer is, and how the two phones'
@@ -87,6 +93,7 @@ class RelativeEkf {
   int _rendezvousCount = 0;
   int _walkTogetherCount = 0;
   int _uwbUpdates = 0;
+  int _bleUpdates = 0;
 
   /// Peer position in our frame. Meaningful only once [anchored].
   Vec2 get relativePosition => Vec2(_dx, _dy);
@@ -129,6 +136,7 @@ class RelativeEkf {
   int get rendezvousCount => _rendezvousCount;
   int get walkTogetherCount => _walkTogetherCount;
   int get uwbUpdates => _uwbUpdates;
+  int get bleUpdates => _bleUpdates;
 
   /// Covariance entry, for tests and the debug screen. Row-major, 0-indexed.
   double covariance(int i, int j) => _p[i * 3 + j];
@@ -152,6 +160,7 @@ class RelativeEkf {
     _rendezvousCount = 0;
     _walkTogetherCount = 0;
     _uwbUpdates = 0;
+    _bleUpdates = 0;
   }
 
   // --- Prediction -----------------------------------------------------------
@@ -365,6 +374,86 @@ class RelativeEkf {
     return true;
   }
 
+  /// A distance inferred from smoothed BLE signal strength.
+  ///
+  /// Two things make this not simply [updateUwbRange] with a bigger sigma.
+  ///
+  /// **The degenerate case is the feature.** [updateUwbRange] refuses below
+  /// [FusionConfig.minBearingDistanceM] because the range Jacobian is a unit
+  /// vector pointing at the peer and there is no such direction at zero
+  /// separation. For BLE that refusal would be exactly backwards: touching
+  /// distance is the one regime where signal strength is unambiguous. So a
+  /// measurement that short is applied as an isotropic *position* update toward
+  /// the origin instead — "you are within `rangeM` of each other" is a statement
+  /// about the whole vector, not about its length — which is the same primitive
+  /// [updateRendezvous] uses, at a sigma the radio earned rather than one a user
+  /// asserted. This is what makes the distance snap back to zero when the pair
+  /// find each other.
+  ///
+  /// **The gate does the work a user would otherwise do.** Signal strength is
+  /// the only input here with no internal consistency check and nobody behind
+  /// it, so it has to prove it is not contradicting the rest of the filter. Note
+  /// the two gates run in opposite directions, deliberately:
+  ///
+  ///   * At range, the risk is attenuation — a pocketed phone at 2 m reads like
+  ///     15 m. Since attenuation only ever pushes the reading *outwards*, the
+  ///     update may pull the pair together freely and push them apart only
+  ///     within [FusionConfig.bleInnovationToleranceM].
+  ///   * At touching distance, the risk is the opposite one: a reflection
+  ///     briefly reading strong and resetting the estimate to zero while the
+  ///     pair are streets apart. That failure is silent and unrecoverable, so
+  ///     here it is the *inward* jump that must clear the gate.
+  ///
+  /// Returns false, changing nothing, when either gate rejects the reading.
+  bool updateBleRange(
+    Micros t,
+    double rangeM, {
+    required double sigmaM,
+    double? gateSigmas,
+  }) {
+    if (!rangeM.isFinite || rangeM < 0 || !sigmaM.isFinite || sigmaM <= 0) {
+      return false;
+    }
+    final gate = gateSigmas ?? config.bleGateSigmas;
+    final dist = math.sqrt(_dx * _dx + _dy * _dy);
+
+    if (rangeM < config.minBearingDistanceM) {
+      final s = math.max(sigmaM, config.bleProximityMinSigmaM);
+      // Only gated once something has anchored the filter. Before that the prior
+      // is 1000 m of "could be anywhere", which no reading should have to argue
+      // with — and letting the first anchor come from BLE is what lets a session
+      // started with the phones side by side anchor without a button press.
+      if (_anchored) {
+        final spread = math.sqrt(
+          positionSigmaM * positionSigmaM + s * s,
+        );
+        if (dist - rangeM > gate * spread) return false;
+      }
+      _updatePosition(Vec2.zero, s);
+      _lastUpdate = FusionUpdate.bleProximity;
+    } else {
+      // Same argument as [updateUwbRange]: no direction to project onto.
+      if (dist < config.minBearingDistanceM) return false;
+
+      final innovation = rangeM - dist;
+      if (innovation > config.bleInnovationToleranceM) return false;
+
+      final h0 = _dx / dist;
+      final h1 = _dy / dist;
+      final s = _innovationCovariance(h0, h1, 0, sigmaM * sigmaM);
+      if (!s.isFinite || s <= 0) return false;
+      if (innovation.abs() > gate * math.sqrt(s)) return false;
+
+      _scalarUpdate(h0, h1, 0, innovation, sigmaM * sigmaM);
+      _lastUpdate = FusionUpdate.bleRange;
+    }
+
+    _anchored = true;
+    _bleUpdates++;
+    _lastUpdateTime = t;
+    return true;
+  }
+
   // --- Linear algebra -------------------------------------------------------
 
   /// Two scalar updates for the two components of a position measurement.
@@ -405,6 +494,20 @@ class RelativeEkf {
     _p[6] = 0;
     _p[7] = 0;
     _p[8] = sigmaRad * sigmaRad;
+  }
+
+  /// Innovation covariance `h P h^T + r` for a measurement row that has not been
+  /// applied yet.
+  ///
+  /// Duplicates three multiplies from [_scalarUpdate] rather than restructuring
+  /// it to hand the value back, because the two callers want different things:
+  /// the update wants the gain, a gate wants only to decide whether to call the
+  /// update at all.
+  double _innovationCovariance(double h0, double h1, double h2, double r) {
+    final ph0 = _p[0] * h0 + _p[1] * h1 + _p[2] * h2;
+    final ph1 = _p[3] * h0 + _p[4] * h1 + _p[5] * h2;
+    final ph2 = _p[6] * h0 + _p[7] * h1 + _p[8] * h2;
+    return h0 * ph0 + h1 * ph1 + h2 * ph2 + r;
   }
 
   /// One scalar Kalman update with measurement row `h` and noise `r`.

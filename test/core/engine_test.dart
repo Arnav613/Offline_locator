@@ -329,4 +329,147 @@ void main() {
     expect(s.uwbFixes, 1);
     expect(s.totalEvents, 7);
   });
+
+  group('signal strength as a range', () {
+    /// A peer packet reporting [motion], so the rendezvous gate can be opened
+    /// and closed from the tests below.
+    PeerPacketEvent peerStill(int t, {int seq = 1}) => PeerPacketEvent(
+          t,
+          state: PeerState(
+            sequence: seq,
+            peerTime: t,
+            position: Vec2.zero,
+            positionSigma: 2.0,
+            heading: 0,
+            headingSigma: 0.2,
+            stepCount: 0,
+            motionState: MotionState.still,
+            capabilities: _a55,
+            pressurePa: null,
+          ),
+        );
+
+    /// Both phones sitting on a table next to each other: a resting IMU so this
+    /// phone classifies itself still, a peer reporting the same, a connected
+    /// link, and a touching-distance signal. Everything the detector watches.
+    void standingTogether(
+      Engine e, {
+      required double from,
+      required double to,
+      int rssi = -40,
+    }) {
+      var seq = (from * 2).round() + 1;
+      for (var ms = (from * 1000).round(); ms <= to * 1000; ms += 10) {
+        final t = ms * 1000;
+        e.handle(ImuEvent(t, accel: const Vec3(0, 0, 9.81), gyro: Vec3.zero));
+        if (ms % 500 == 0) {
+          e.handle(peerStill(t, seq: seq++));
+          e.handle(LinkEvent(t, state: LinkState.connected, rssi: rssi));
+        }
+      }
+    }
+
+    /// Runs the pair through the whole reunion: linked, both still, and a
+    /// touching-distance signal held past the detector's five-second hold.
+    Engine reunion({EngineConfig? config}) {
+      final e = _engine(config: config);
+      e.handle(const UserActionEvent(0, action: UserAction.sessionStart));
+      standingTogether(e, from: 0, to: 10);
+      return e;
+    }
+
+    test('a strong steady link is turned into a distance', () {
+      final e = _engine();
+      for (var i = 0; i < 5; i++) {
+        e.handle(LinkEvent(_sec(i * 2.0), state: LinkState.connected, rssi: -55));
+      }
+      final s = e.snapshot();
+      expect(s.bleRangeM, isNotNull);
+      expect(s.bleRangeM!, closeTo(1.0, 0.1));
+      expect(s.bleRssiSmoothed, -55.0);
+    });
+
+    test('a bouncing link is turned into nothing', () {
+      final e = _engine();
+      for (var i = 0; i < 8; i++) {
+        e.handle(LinkEvent(_sec(i * 2.0),
+            state: LinkState.connected, rssi: i.isEven ? -45 : -80));
+      }
+      expect(e.snapshot().bleRangeM, isNull,
+          reason: 'a channel that is flapping is not measuring a distance');
+    });
+
+    test('a disconnect drops the window rather than averaging across it', () {
+      final e = _engine();
+      for (var i = 0; i < 5; i++) {
+        e.handle(LinkEvent(_sec(i * 2.0), state: LinkState.connected, rssi: -55));
+      }
+      expect(e.snapshot().bleRangeM, isNotNull);
+      e.handle(LinkEvent(_sec(11), state: LinkState.disconnected));
+      final s = e.snapshot();
+      expect(s.bleRangeM, isNull);
+      expect(s.rssi, isNull);
+    });
+
+    test('the pair being together resets the estimate without a tap', () {
+      final e = reunion();
+      final s = e.snapshot();
+      expect(s.lastAutoTogether, isNotNull,
+          reason: 'this is the whole request: they are together again');
+      expect(s.lastRendezvous, isNotNull);
+      expect(e.snapshot().stats.autoTogetherResets, 1);
+      expect(s.distanceM, isNotNull);
+      expect(s.distanceM!, lessThan(1.0));
+    });
+
+    test('the reset is applied exactly once, by exactly one path', () {
+      final e = reunion();
+      expect(e.fusion.rendezvousCount, 0,
+          reason: 'the automatic path goes through the gated BLE update; '
+              'applying both would fold one measurement in twice and leave '
+              'the filter more certain than the evidence allows');
+      expect(e.snapshot().stats.autoTogetherResets, 1);
+    });
+
+    test('standing around afterwards does not reset it again and again', () {
+      final e = reunion();
+      standingTogether(e, from: 10.01, to: 40);
+      expect(e.snapshot().stats.autoTogetherResets, 1,
+          reason: 'the re-arm interval is a minute, and they have been '
+              'standing there for forty seconds');
+    });
+
+    test('walking past a stranger is not a reunion', () {
+      final e = _engine();
+      e.handle(const UserActionEvent(0, action: UserAction.sessionStart));
+      for (var ms = 0; ms <= 10000; ms += 10) {
+        final t = ms * 1000;
+        e.handle(ImuEvent(t, accel: const Vec3(0, 0, 9.81), gyro: Vec3.zero));
+        if (ms % 500 == 0) {
+          // The peer is walking, so the detector's own gate never closes.
+          e.handle(_peerPacket(t, seq: ms ~/ 500 + 1));
+          e.handle(LinkEvent(t, state: LinkState.connected, rssi: -40));
+        }
+      }
+      expect(e.snapshot().lastAutoTogether, isNull);
+      expect(e.snapshot().stats.autoTogetherResets, 0);
+    });
+
+    test('the kill switch takes the radio out of the estimate entirely', () {
+      final off = reunion(config: const EngineConfig(bleRangingEnabled: false));
+      expect(off.snapshot().bleRangeM, isNull);
+      expect(off.snapshot().lastAutoTogether, isNull);
+      expect(off.snapshot().stats.bleRangeUpdates, 0);
+      expect(off.fusion.anchored, isFalse,
+          reason: 'with it off the engine produces what it always produced');
+    });
+
+    test('the automatic reset can be turned off without turning off ranging', () {
+      final e = reunion(config: const EngineConfig(autoRendezvousEnabled: false));
+      expect(e.snapshot().lastAutoTogether, isNull);
+      expect(e.snapshot().rendezvousProposed, isTrue,
+          reason: 'it still offers; it just does not act');
+      expect(e.snapshot().bleRangeM, isNotNull);
+    });
+  });
 }

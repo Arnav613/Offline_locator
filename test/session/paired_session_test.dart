@@ -22,6 +22,7 @@ void main() {
     DateTime? pairedAt,
     Duration lifetime = PairedSession.defaultLifetime,
     StepCalibration? calibration,
+    BleRangeCalibration? bleCalibration,
   }) =>
       PairedSession(
         key: SessionKey.generate(),
@@ -29,6 +30,15 @@ void main() {
         peerName: 'Arnav',
         lifetime: lifetime,
         calibration: calibration,
+        bleCalibration: bleCalibration,
+      );
+
+  BleRangeCalibration ble(double dbm, {int samples = 3, double sigmaDb = 2}) =>
+      BleRangeCalibration(
+        refRssiDbm: dbm,
+        sigmaDb: sigmaDb,
+        samples: samples,
+        measuredAt: DateTime(2026, 8, 2, 22),
       );
 
   group('PairedSession', () {
@@ -212,6 +222,73 @@ void main() {
 
       expect(loaded!.isCalibrated, isTrue);
       expect(loaded.engineConfig().pdr.stepLength.weinbergK, closeTo(0.61, 1e-9));
+    });
+  });
+
+  group('BleRangeCalibration', () {
+    test('round-trips through JSON', () {
+      final original = session(bleCalibration: ble(-52.5));
+      final restored = PairedSession.fromJson(original.toJson());
+      expect(restored.bleCalibration!.refRssiDbm, -52.5);
+      expect(restored.bleCalibration!.sigmaDb, 2);
+      expect(restored.bleCalibration!.samples, 3);
+    });
+
+    test('a session file written before this existed still loads', () {
+      final old = session().toJson()..remove('bleCalibration');
+      final restored = PairedSession.fromJson(old);
+      expect(restored.bleCalibration, isNull,
+          reason: 'an old pairing should keep working and learn again');
+    });
+
+    test('averages the observations it is given', () {
+      var c = BleRangeCalibration.first(-50, at: DateTime(2026));
+      c = c.merge(-52, at: DateTime(2026));
+      c = c.merge(-54, at: DateTime(2026));
+      expect(c.refRssiDbm, closeTo(-52, 1e-9));
+      expect(c.samples, 3);
+      expect(c.sigmaDb, greaterThan(0),
+          reason: 'three readings that disagree should widen the estimate');
+    });
+
+    test('clamps an observation that cannot be a metre of air', () {
+      // The failure this guard exists for: something fires "together" while the
+      // pair are not, and the reference learns a level from that distance.
+      final c = BleRangeCalibration.first(-95, at: DateTime(2026));
+      expect(c.refRssiDbm,
+          greaterThanOrEqualTo(-55.0 - BleRangeCalibration.maxDeviationDb));
+    });
+
+    test('is not applied until enough meetups have contributed', () {
+      final one = session(bleCalibration: ble(-48, samples: 1));
+      expect(one.bleCalibration!.isUsable, isFalse);
+      expect(one.engineConfig().fusion.bleRange.refRssiDbm, -55.0,
+          reason: 'one reading of one moment is not a calibration');
+
+      final three = session(bleCalibration: ble(-48, samples: 3));
+      expect(three.engineConfig().fusion.bleRange.refRssiDbm, -48.0);
+    });
+
+    test('never reports a spread tighter than three observations can support', () {
+      final agreed = session(bleCalibration: ble(-48, sigmaDb: 0));
+      expect(agreed.engineConfig().fusion.bleRange.rssiSigmaDb, 3.0,
+          reason: 'three readings agreeing exactly proves the sample is small, '
+              'not that the radio is repeatable');
+    });
+
+    test('does not disturb the step calibration alongside it', () {
+      final both = session(
+        calibration: StepCalibration(
+          weinbergK: 0.61,
+          gainSigma: 0.04,
+          distanceM: 420,
+          measuredAt: DateTime(2026, 8, 2, 20),
+        ),
+        bleCalibration: ble(-48),
+      );
+      final config = both.engineConfig();
+      expect(config.pdr.stepLength.weinbergK, 0.61);
+      expect(config.fusion.bleRange.refRssiDbm, -48.0);
     });
   });
 }

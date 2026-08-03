@@ -159,6 +159,31 @@ class EngineState {
   /// having a button appear from nowhere.
   final Duration? rendezvousHeldFor;
 
+  /// When the pair were last declared together without anyone tapping anything.
+  ///
+  /// Distinct from [lastRendezvous], which is set by either path. The UI wants
+  /// to know which happened: a reset the user asked for needs no explanation,
+  /// and one that arrived on its own does.
+  final Micros? lastAutoTogether;
+
+  // --- What the radio is saying ---------------------------------------------
+
+  /// Distance implied by signal strength, metres, or null when the link is not
+  /// saying anything usable — which is most of the time, and not a fault.
+  final double? bleRangeM;
+
+  /// One-sigma on [bleRangeM], metres. Grows with the range itself, so a large
+  /// value next to a large range is the model working rather than failing.
+  final double? bleRangeSigmaM;
+
+  /// Windowed median signal strength, dBm. Diagnostic: the raw [rssi] above
+  /// jumps around far too much to read anything off.
+  final double? bleRssiSmoothed;
+
+  /// Spread across the smoothing window, dB. The number that decides whether
+  /// [bleRangeM] exists at all.
+  final double? bleRssiSpreadDb;
+
   /// Whether a walk-together window is currently open.
   final bool walkingTogether;
 
@@ -232,6 +257,11 @@ class EngineState {
     this.lastRendezvous,
     this.rendezvousProposed = false,
     this.rendezvousHeldFor,
+    this.lastAutoTogether,
+    this.bleRangeM,
+    this.bleRangeSigmaM,
+    this.bleRssiSmoothed,
+    this.bleRssiSpreadDb,
     this.walkingTogether = false,
     this.aligned = false,
     this.lastFusionUpdate,
@@ -320,6 +350,11 @@ class EngineState {
     Micros? lastRendezvous,
     bool? rendezvousProposed,
     Duration? rendezvousHeldFor,
+    Micros? lastAutoTogether,
+    double? bleRangeM,
+    double? bleRangeSigmaM,
+    double? bleRssiSmoothed,
+    double? bleRssiSpreadDb,
     bool? walkingTogether,
     bool? aligned,
     FusionUpdate? lastFusionUpdate,
@@ -365,6 +400,11 @@ class EngineState {
         lastRendezvous: lastRendezvous ?? this.lastRendezvous,
         rendezvousProposed: rendezvousProposed ?? this.rendezvousProposed,
         rendezvousHeldFor: rendezvousHeldFor ?? this.rendezvousHeldFor,
+        lastAutoTogether: lastAutoTogether ?? this.lastAutoTogether,
+        bleRangeM: bleRangeM ?? this.bleRangeM,
+        bleRangeSigmaM: bleRangeSigmaM ?? this.bleRangeSigmaM,
+        bleRssiSmoothed: bleRssiSmoothed ?? this.bleRssiSmoothed,
+        bleRssiSpreadDb: bleRssiSpreadDb ?? this.bleRssiSpreadDb,
         walkingTogether: walkingTogether ?? this.walkingTogether,
         aligned: aligned ?? this.aligned,
         lastFusionUpdate: lastFusionUpdate ?? this.lastFusionUpdate,
@@ -434,6 +474,21 @@ class EngineStats {
   /// this is corrections applied, not buttons pressed.
   final int walkTogetherFixes;
 
+  /// Signal-strength readings the filter actually accepted.
+  ///
+  /// Worth reading against the session length rather than in isolation. A
+  /// session with thousands is one where the radio has been steering the
+  /// estimate; one with a handful means the gates were doing their job and the
+  /// answer came from dead reckoning, which is the expected case for a pair who
+  /// spent the night far apart.
+  final int bleRangeUpdates;
+
+  /// Resets applied because the pair were detected together, with no tap.
+  ///
+  /// A subset of [rendezvousResets]. The difference between the two is how often
+  /// the user had to think about it.
+  final int autoTogetherResets;
+
   /// Peer packets that could not be turned into a hop of the peer's path,
   /// because time went backwards or the peer restarted its dead reckoning.
   ///
@@ -456,6 +511,8 @@ class EngineStats {
     this.largestImuGap = 0,
     this.rendezvousResets = 0,
     this.walkTogetherFixes = 0,
+    this.bleRangeUpdates = 0,
+    this.autoTogetherResets = 0,
     this.peerDiscontinuities = 0,
   });
 
@@ -480,6 +537,8 @@ class EngineStats {
         'rdv': rendezvousResets,
         'walkTogether': walkTogetherFixes,
         'peerGaps': peerDiscontinuities,
+        'bleRange': bleRangeUpdates,
+        'autoTogether': autoTogetherResets,
       };
 
   @override

@@ -449,5 +449,49 @@ void main() {
           reason: 'with no idea which way the peer is going, uncertainty past '
               'the nudge threshold is the honest state to be in');
     });
+
+    test('finding each other again puts the estimate back to zero', () {
+      // The whole point of the feature, end to end on the synthetic pair: they
+      // walk apart, the frames drift, and then they stand together with a
+      // touching-distance link — and the estimate comes back on its own.
+      final p = _runPair(rendezvousAt: const [Duration.zero]);
+      final apart = p.a.snapshot().distanceM;
+      expect(apart, isNotNull);
+      expect(apart!, greaterThan(5.0),
+          reason: 'they have to actually be apart for the reunion to mean '
+              'anything');
+
+      // Both phones sitting still next to each other, exactly as
+      // `RendezvousDetector` requires, for longer than its five-second hold.
+      var t = p.a.now;
+      for (var i = 0; i < 1200; i++) {
+        t += 10000;
+        p.a.handle(ImuEvent(t, accel: const Vec3(0, 0, 9.81), gyro: Vec3.zero));
+        if (i % 50 == 0) {
+          p.a.handle(PeerPacketEvent(
+            t,
+            state: PeerState(
+              sequence: 10000 + i,
+              peerTime: t,
+              position: p.b.snapshot().selfPosition,
+              positionSigma: 2.0,
+              heading: 0,
+              headingSigma: 0.2,
+              stepCount: 0,
+              motionState: MotionState.still,
+              capabilities: const DeviceCapabilities(platform: 'android'),
+            ),
+          ));
+          p.a.handle(LinkEvent(t, state: LinkState.connected, rssi: -40));
+        }
+      }
+
+      final s = p.a.snapshot();
+      expect(s.lastAutoTogether, isNotNull,
+          reason: 'nobody tapped anything; the radio and the still detector '
+              'agreed the pair had met');
+      expect(s.distanceM!, lessThan(1.0));
+      expect(s.stats.autoTogetherResets, 1);
+    });
   });
 }

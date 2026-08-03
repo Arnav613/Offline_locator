@@ -437,4 +437,119 @@ void main() {
       expect(f.positionSigmaM, greaterThan(100));
     });
   });
+
+  group('BLE range', () {
+    /// Puts the peer at a known place with a believable covariance, the way a
+    /// rendezvous followed by a walk would, so the gates below are argued
+    /// against a filter that has a real opinion rather than the 1000 m prior.
+    RelativeEkf anchoredAt(double metres, {double sigmaM = 1.0}) {
+      final f = RelativeEkf();
+      f.updateRendezvous(_sec(0));
+      f.predictSelf(_leg(math.pi, metres), varianceM2: sigmaM * sigmaM);
+      return f;
+    }
+
+    test('pulls a drifted estimate in toward a nearer reading', () {
+      final f = anchoredAt(10);
+      final before = f.relativePosition.norm;
+      expect(f.updateBleRange(_sec(1), 8.0, sigmaM: 3.0), isTrue);
+      final after = f.relativePosition.norm;
+      expect(after, lessThan(before));
+      expect(after, greaterThan(8.0),
+          reason: 'a 3 m sigma is a nudge, not a replacement');
+      expect(f.lastUpdate, FusionUpdate.bleRange);
+      expect(f.bleUpdates, 1);
+    });
+
+    test('moves the estimate less than a UWB reading at the same range', () {
+      final ble = anchoredAt(10);
+      final uwb = anchoredAt(10);
+      ble.updateBleRange(_sec(1), 8.0, sigmaM: 3.0);
+      uwb.updateUwbRange(_sec(1), 8.0);
+      expect(
+        (ble.relativePosition.norm - 10).abs(),
+        lessThan((uwb.relativePosition.norm - 10).abs()),
+        reason: 'signal strength must not out-vote time of flight',
+      );
+    });
+
+    test('may pull the pair together but not push them apart', () {
+      final f = anchoredAt(3);
+      final before = f.relativePosition;
+      expect(f.updateBleRange(_sec(1), 8.0, sigmaM: 3.0), isFalse,
+          reason: 'bodies and pockets only ever attenuate, so a weak reading '
+              'is evidence of an obstruction rather than of distance');
+      expect(f.relativePosition.x, before.x);
+      expect(f.relativePosition.y, before.y);
+      expect(f.bleUpdates, 0);
+    });
+
+    test('refuses a reading the current belief calls impossible', () {
+      final f = anchoredAt(40, sigmaM: 0.2);
+      expect(f.updateBleRange(_sec(1), 0.5, sigmaM: 0.5), isFalse,
+          reason: 'an unattended reset to zero from one reflected packet is '
+              'the failure this whole design is arranged to avoid');
+      expect(f.relativePosition.norm, greaterThan(30));
+    });
+
+    test('and it is the gate refusing, not the geometry', () {
+      final f = anchoredAt(40, sigmaM: 0.2);
+      final before = f.relativePosition.norm;
+      expect(f.updateBleRange(_sec(1), 0.5, sigmaM: 0.5, gateSigmas: 1e9), isTrue);
+      expect(f.relativePosition.norm, lessThan(before),
+          reason: 'the same reading applies once the gate is opened, so it was '
+              'the gate that refused it and not a degenerate Jacobian');
+    });
+
+    test('a touching-distance reading converges the vector to zero', () {
+      final f = anchoredAt(6);
+      expect(f.updateBleRange(_sec(1), 0.4, sigmaM: 0.4), isTrue);
+      expect(f.lastUpdate, FusionUpdate.bleProximity);
+
+      // One reading does not snap the estimate to zero, and should not: the
+      // filter still carries a metre of its own uncertainty, so it blends. The
+      // link samples every two seconds, and a pair who have found each other
+      // stay found, so what matters is that the sequence converges.
+      expect(f.relativePosition.norm, lessThan(6.0));
+      for (var i = 2; i < 8; i++) {
+        f.updateBleRange(_sec(i * 2.0), 0.4, sigmaM: 0.4);
+      }
+      expect(f.relativePosition.norm, lessThan(0.5),
+          reason: 'this is the whole point: the phones are together again');
+      expect(f.positionSigmaM, lessThan(0.5));
+    });
+
+    test('a touching-distance reading can anchor a filter nothing else has', () {
+      final f = RelativeEkf();
+      expect(f.anchored, isFalse);
+      expect(f.updateBleRange(_sec(1), 0.3, sigmaM: 0.5), isTrue,
+          reason: 'a session started with the phones side by side should not '
+              'need a button press to know where the peer is');
+      expect(f.anchored, isTrue);
+      expect(f.positionSigmaM, lessThan(1.0));
+    });
+
+    test('a range update is refused at degenerate separation', () {
+      final f = anchoredAt(0.5);
+      expect(f.updateBleRange(_sec(1), 2.0, sigmaM: 1.0), isFalse);
+    });
+
+    test('stays numerically healthy under a long run of updates', () {
+      final f = RelativeEkf();
+      f.updateRendezvous(_sec(0));
+      for (var i = 0; i < 1000; i++) {
+        f.driftTo(_sec(i.toDouble()));
+        f.predictPeer(_leg(i * 0.3, 0.7), sigmaM: 0.2, dtSeconds: 1);
+        f.updateBleRange(_sec(i.toDouble()), 3.0, sigmaM: 1.5);
+      }
+      for (var i = 0; i < 3; i++) {
+        for (var j = 0; j < 3; j++) {
+          expect(f.covariance(i, j).isFinite, isTrue);
+          expect(f.covariance(i, j), closeTo(f.covariance(j, i), 1e-12));
+        }
+        expect(f.covariance(i, i), greaterThanOrEqualTo(0));
+      }
+      expect(f.relativePosition.norm.isFinite, isTrue);
+    });
+  });
 }
