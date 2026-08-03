@@ -16,6 +16,14 @@ class LinkConfig {
   /// packet costs radio time across a six-hour night.
   final Duration sendInterval;
 
+  /// How often our own GNSS fix is pushed to the peer.
+  ///
+  /// Slower than [sendInterval] on purpose. A fix changes at 1 Hz at best, and
+  /// the receiving end ages what it holds rather than needing it refreshed — so
+  /// the only thing a faster rate would buy is a slightly smaller age on the
+  /// fix, at the cost of radio time across a six-hour night.
+  final Duration gnssBroadcastInterval;
+
   /// How often to sample RSSI. Slow on purpose — it is only ever asked to
   /// answer "are we touching?", and that is not a fast-moving question.
   final Duration rssiInterval;
@@ -47,6 +55,7 @@ class LinkConfig {
 
   const LinkConfig({
     this.sendInterval = const Duration(milliseconds: 500),
+    this.gnssBroadcastInterval = const Duration(seconds: 2),
     this.rssiInterval = const Duration(seconds: 2),
     this.reconnectBackoffMin = const Duration(seconds: 1),
     this.reconnectBackoffMax = const Duration(seconds: 20),

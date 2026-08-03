@@ -63,7 +63,18 @@ enum ControlFrameType {
   /// notification speed that is single-digit milliseconds, over which two phones
   /// held still by hand move immeasurably; it is the humans' aim, not the link,
   /// that dominates the error budget here.
-  align(2);
+  align(2),
+
+  /// One GNSS fix, in absolute coordinates. See [GnssFrame].
+  ///
+  /// A control frame rather than a field on the state packet, and the reason is
+  /// the MTU floor: the state packet is 16 bytes precisely so it survives a link
+  /// whose MTU negotiation failed, and latitude and longitude at any useful
+  /// resolution are eight bytes on their own. They also do not need the state
+  /// packet's rate — a fix arrives at 1 Hz and matters for as long as it is
+  /// fresh, where the dead-reckoned position is sent twice a second because it
+  /// is the input to a filter.
+  gnssFix(3);
 
   const ControlFrameType(this.wireValue);
   final int wireValue;

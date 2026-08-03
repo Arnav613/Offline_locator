@@ -149,6 +149,14 @@ class RadarReadout {
       return 'Roughly that far away, but the direction has gone vague. Meet up '
           'to reset it.';
     }
+    // Worth saying out loud, because it changes what the number means rather
+    // than only how big it is: a GPS separation does not get worse the longer
+    // the night goes on, so a user who has learnt to distrust the arrow after an
+    // hour should stop distrusting it here.
+    if (state.globalActive) {
+      return 'Give or take ${state.relativeSigmaM.round()} m — both phones can '
+          'see satellites, so this does not drift.';
+    }
     return 'Give or take ${state.relativeSigmaM.round()} m.';
   }
 

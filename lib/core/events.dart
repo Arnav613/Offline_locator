@@ -34,6 +34,7 @@ sealed class Event {
       GpsEvent.tag => GpsEvent.fromJson(t, j),
       LinkEvent.tag => LinkEvent.fromJson(t, j),
       PeerPacketEvent.tag => PeerPacketEvent.fromJson(t, j),
+      PeerGpsEvent.tag => PeerGpsEvent.fromJson(t, j),
       UwbEvent.tag => UwbEvent.fromJson(t, j),
       UserActionEvent.tag => UserActionEvent.fromJson(t, j),
       final unknown => throw FormatException('Unknown event kind "$unknown"'),
@@ -274,6 +275,60 @@ class PeerPacketEvent extends Event {
 
   static PeerPacketEvent fromJson(Micros t, Map<String, dynamic> j) =>
       PeerPacketEvent(t, state: PeerState.fromJson(j['st'] as Map<String, dynamic>));
+}
+
+/// A GNSS fix the peer sent us over the link.
+///
+/// Carried as its own event rather than as a field on [PeerPacketEvent] because
+/// the two travel at different rates and in different frames: the state packet
+/// is 2 Hz of *relative* dead reckoning that must stay inside the 20-byte BLE
+/// payload floor, while this is a slower trickle of *absolute* coordinates that
+/// would not fit beside it.
+///
+/// [t] is when the frame arrived on our sensor clock. The fix itself is older by
+/// [ageMicros], which is the only part of the peer's timing that transfers — the
+/// two phones stamp their events with their own monotonic uptimes and share no
+/// clock base at all.
+class PeerGpsEvent extends Event {
+  static const tag = 'peergps';
+
+  final double latitude;
+  final double longitude;
+
+  /// Horizontal accuracy the peer's receiver claimed, metres.
+  final double accuracyM;
+
+  /// How old the fix already was when the peer sent it, microseconds.
+  final Micros ageMicros;
+
+  const PeerGpsEvent(
+    super.t, {
+    required this.latitude,
+    required this.longitude,
+    required this.accuracyM,
+    this.ageMicros = 0,
+  });
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() => {
+        't': t,
+        'e': tag,
+        'lat': latitude,
+        'lon': longitude,
+        'acc': accuracyM,
+        'age': ageMicros,
+      };
+
+  static PeerGpsEvent fromJson(Micros t, Map<String, dynamic> j) => PeerGpsEvent(
+        t,
+        latitude: (j['lat'] as num).toDouble(),
+        longitude: (j['lon'] as num).toDouble(),
+        accuracyM: (j['acc'] as num).toDouble(),
+        ageMicros: (j['age'] as num?)?.toInt() ?? 0,
+      );
 }
 
 /// A UWB ranging fix: true time-of-flight distance, and bearing where available.

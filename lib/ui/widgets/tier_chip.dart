@@ -17,6 +17,7 @@ class TierChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final (label, color) = switch (tier) {
       RangingTier.ranged => ('RANGED', Colors.greenAccent),
+      RangingTier.global => ('GPS', Colors.tealAccent),
       RangingTier.linked => ('LINKED', Colors.lightBlueAccent),
       RangingTier.stale => ('STALE', Colors.orangeAccent),
       RangingTier.lost => ('LOST', Colors.redAccent),

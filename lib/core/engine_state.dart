@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'fusion/relative_ekf.dart';
+import 'gnss/global_locator.dart';
 import 'model.dart';
 import 'pdr/heading_tracker.dart';
 import 'truth/gps_truth.dart';
@@ -113,7 +114,12 @@ class EngineState {
   // --- Relative estimate ----------------------------------------------------
 
   /// The answer the whole app exists to produce: where the peer is, in our
-  /// frame, in metres. Null until the filter has anything to say.
+  /// frame, in metres. Null until something has anything to say.
+  ///
+  /// Comes from [globalRelative] whenever that exists and from the relative
+  /// filter otherwise — see [Engine.snapshot]. Every consumer wants whichever is
+  /// better and none of them should have to ask which, so the choice is made
+  /// once, here, and [tier] names the winner.
   final Vec2? relativePosition;
 
   /// One-sigma uncertainty on [relativePosition], metres. Drives the size of the
@@ -125,6 +131,25 @@ class EngineState {
   final double frameOffsetRad;
 
   final double frameOffsetSigmaRad;
+
+  /// The relative filter's own answer, whether or not it is the one being shown.
+  ///
+  /// Reported separately so that the dead-reckoned solution stays visible while
+  /// GNSS is carrying the display. The difference between this and
+  /// [globalRelative] is drift, measured for free and without anyone having to
+  /// walk anywhere — which is the number that says when the pair should sync up
+  /// before they go back indoors.
+  final Vec2? fusionRelativePosition;
+
+  final double fusionRelativeSigmaM;
+
+  /// The vector between the two phones as measured by their two GNSS receivers,
+  /// or null whenever that is not available — which is most of the time indoors,
+  /// and is not an error.
+  ///
+  /// When this is non-null it *is* [relativePosition], and [tier] reads
+  /// [RangingTier.global].
+  final GlobalRelative? globalRelative;
 
   /// Peer's altitude relative to ours, metres. Null unless both phones have a
   /// barometer — much of mid-range Android does not.
@@ -220,6 +245,14 @@ class EngineState {
   /// days away from the walk it is supposed to be scoring.
   final Micros? lastGpsFixTime;
 
+  /// When the peer's last GNSS fix arrived, on our clock.
+  ///
+  /// Read against [lastGpsFixTime] to tell the two ways the global tier fails
+  /// apart: our own receiver having nothing to say, versus the peer's fixes not
+  /// reaching us. Those look identical from the tier alone and need entirely
+  /// different fixes.
+  final Micros? lastPeerGpsFixTime;
+
   final EngineStats stats;
 
   const EngineState({
@@ -248,6 +281,9 @@ class EngineState {
     this.peerLastSeen,
     this.relativePosition,
     this.relativeSigmaM = double.infinity,
+    this.fusionRelativePosition,
+    this.fusionRelativeSigmaM = double.infinity,
+    this.globalRelative,
     this.frameOffsetRad = 0,
     this.frameOffsetSigmaRad = double.infinity,
     this.relativeAltitudeM,
@@ -268,8 +304,25 @@ class EngineState {
     this.syncNudge = false,
     this.gpsComparison,
     this.lastGpsFixTime,
+    this.lastPeerGpsFixTime,
     this.stats = const EngineStats(),
   });
+
+  /// Whether the vector on screen is being measured from satellites rather than
+  /// accumulated from footsteps.
+  bool get globalActive => globalRelative != null;
+
+  /// How far the dead-reckoned answer has wandered from the measured one,
+  /// metres, or null while only one of the two exists.
+  ///
+  /// The honest read on accumulated drift, available only outdoors — which is
+  /// where to take it, since it is the same drift that will be carried back in.
+  double? get fusionDriftM {
+    final measured = globalRelative?.vectorLocal;
+    final dead = fusionRelativePosition;
+    if (measured == null || dead == null) return null;
+    return (dead - measured).norm;
+  }
 
   /// How far the last GNSS fix sits from engine time. Should be a second or two.
   ///
@@ -340,6 +393,9 @@ class EngineState {
     Micros? peerLastSeen,
     Vec2? relativePosition,
     double? relativeSigmaM,
+    Vec2? fusionRelativePosition,
+    double? fusionRelativeSigmaM,
+    GlobalRelative? globalRelative,
     double? frameOffsetRad,
     double? frameOffsetSigmaRad,
     double? relativeAltitudeM,
@@ -361,6 +417,7 @@ class EngineState {
     bool? syncNudge,
     GpsComparison? gpsComparison,
     Micros? lastGpsFixTime,
+    Micros? lastPeerGpsFixTime,
     EngineStats? stats,
   }) =>
       EngineState(
@@ -390,6 +447,10 @@ class EngineState {
         peerLastSeen: peerLastSeen ?? this.peerLastSeen,
         relativePosition: relativePosition ?? this.relativePosition,
         relativeSigmaM: relativeSigmaM ?? this.relativeSigmaM,
+        fusionRelativePosition:
+            fusionRelativePosition ?? this.fusionRelativePosition,
+        fusionRelativeSigmaM: fusionRelativeSigmaM ?? this.fusionRelativeSigmaM,
+        globalRelative: globalRelative ?? this.globalRelative,
         frameOffsetRad: frameOffsetRad ?? this.frameOffsetRad,
         frameOffsetSigmaRad: frameOffsetSigmaRad ?? this.frameOffsetSigmaRad,
         relativeAltitudeM: relativeAltitudeM ?? this.relativeAltitudeM,
@@ -411,6 +472,7 @@ class EngineState {
         syncNudge: syncNudge ?? this.syncNudge,
         gpsComparison: gpsComparison ?? this.gpsComparison,
         lastGpsFixTime: lastGpsFixTime ?? this.lastGpsFixTime,
+        lastPeerGpsFixTime: lastPeerGpsFixTime ?? this.lastPeerGpsFixTime,
         stats: stats ?? this.stats,
       );
 
@@ -432,6 +494,14 @@ class EngineStats {
   final int baroSamples;
   final int attitudeSamples;
   final int gpsSamples;
+
+  /// GNSS fixes received from the peer over the link.
+  ///
+  /// Zero against a healthy [gpsSamples] is the diagnosis for a global tier that
+  /// never engages: this phone can see satellites and the other end either
+  /// cannot or is not sending. Nothing else distinguishes the two.
+  final int peerGpsFixes;
+
   final int peerPackets;
   final int uwbFixes;
 
@@ -504,6 +574,7 @@ class EngineStats {
     this.baroSamples = 0,
     this.attitudeSamples = 0,
     this.gpsSamples = 0,
+    this.peerGpsFixes = 0,
     this.peerPackets = 0,
     this.uwbFixes = 0,
     this.magSamplesAccepted = 0,
@@ -530,6 +601,7 @@ class EngineStats {
         'baro': baroSamples,
         'att': attitudeSamples,
         'gps': gpsSamples,
+        'peerGps': peerGpsFixes,
         'peer': peerPackets,
         'uwb': uwbFixes,
         'ooo': outOfOrderEvents,

@@ -205,7 +205,12 @@ class _RadarScreenState extends State<RadarScreen> {
     // Before anything else worth acting on: with no shared frame there is no
     // such thing as a direction to the peer, so this is not one prompt among
     // several but the precondition for the screen meaning anything.
-    if (state != null && !state.aligned) {
+    //
+    // Unless the pair are outdoors. A global fix carries its own frame — true
+    // north, which both phones can see for themselves — so asking two people
+    // under a sky to line their phones up would be asking them to establish
+    // something already established.
+    if (state != null && !state.aligned && !state.globalActive) {
       banners.add(_Banner(
         icon: Icons.explore,
         text: 'Hold both phones side by side, pointing the same way, then tap. '

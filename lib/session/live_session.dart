@@ -6,7 +6,9 @@ import 'package:flutter/widgets.dart';
 import '../ble/ble_transport.dart';
 import '../ble/control_frame.dart';
 import '../ble/ephemeral_id.dart';
+import '../ble/gnss_frame.dart';
 import '../ble/link_manager.dart';
+import '../ble/packet_codec.dart';
 import '../core/engine.dart';
 import '../core/engine_config.dart';
 import '../core/engine_state.dart';
@@ -414,6 +416,10 @@ class LiveSession extends ChangeNotifier {
   /// moment. It is *not* rebroadcast, or two phones would volley the frame back
   /// and forth for as long as the link stayed up.
   void _onControlMessage(ControlMessage message) {
+    if (message.type == ControlFrameType.gnssFix) {
+      _onPeerGnssFrame(message.payload);
+      return;
+    }
     if (message.type == ControlFrameType.align) {
       final engine = _engine;
       if (engine == null || !_sessionStartInjected) return;
@@ -423,6 +429,86 @@ class LiveSession extends ChangeNotifier {
       return;
     }
     _uwb?.onControlMessage(message);
+  }
+
+  /// Turns a peer's GNSS frame into an event and feeds it to the engine.
+  ///
+  /// Stamped with engine time rather than with anything from the frame: the two
+  /// phones share no clock base, so the peer's own timestamps would be a number
+  /// from another timeline. How old the fix is travels in the frame instead,
+  /// which is a duration and therefore does transfer.
+  ///
+  /// A frame that will not decode is dropped and counted like a bad state
+  /// packet. Guessing at coordinates is how a user is sent to the wrong street.
+  void _onPeerGnssFrame(Uint8List payload) {
+    final engine = _engine;
+    if (engine == null || !_sessionStartInjected) return;
+    try {
+      _dispatch(GnssFrame.decode(payload, t: engine.now));
+    } on PacketFormatException {
+      _peerGnssFramesRejected++;
+      return;
+    }
+    _state = engine.snapshot();
+    notifyListeners();
+  }
+
+  /// Frames from the peer that could not be decoded. Non-zero with a healthy
+  /// link means a build mismatch — invisible otherwise, because the only symptom
+  /// is a global tier that never engages.
+  int get peerGnssFramesRejected => _peerGnssFramesRejected;
+  int _peerGnssFramesRejected = 0;
+
+  int get gnssFramesSent => _gnssFramesSent;
+  int _gnssFramesSent = 0;
+
+  Micros? _lastGnssBroadcast;
+  Micros? _lastGnssBroadcastFixTime;
+
+  /// Sends our latest fix to the peer, at most every
+  /// [LinkConfig.gnssBroadcastInterval].
+  ///
+  /// Fire and forget, like every other control frame — there is nothing to
+  /// acknowledge and the next fix is a second away. A fix already sent is not
+  /// sent again: the receiver ages what it has, so repeating one buys nothing
+  /// and costs radio time.
+  void _maybeBroadcastGnss(Micros now) {
+    final link = _link;
+    final engine = _engine;
+    if (link == null || engine == null) return;
+
+    final fix = engine.lastGps;
+    if (fix == null) return;
+    if (fix.t == _lastGnssBroadcastFixTime) return;
+
+    final last = _lastGnssBroadcast;
+    if (last != null &&
+        now - last < linkConfig.gnssBroadcastInterval.inMicroseconds) {
+      return;
+    }
+
+    _lastGnssBroadcast = now;
+    _lastGnssBroadcastFixTime = fix.t;
+    _gnssFramesSent++;
+
+    unawaited(() async {
+      try {
+        await link.sendControl(
+          ControlFrameType.gnssFix,
+          GnssFrame.encode(
+            latitude: fix.latitude,
+            longitude: fix.longitude,
+            accuracyM: fix.accuracyM,
+            // Aged at the moment of sending rather than at the moment of the
+            // fix, so the peer's staleness gate is looking at the right number.
+            ageMicros: now - fix.t,
+          ),
+        );
+      } catch (_) {
+        // A radio that refuses the frame is not a reason to stop recording, and
+        // the next fix is a second away.
+      }
+    }());
   }
 
   void _onBatch(SensorBatch batch) {
@@ -483,6 +569,11 @@ class LiveSession extends ChangeNotifier {
     // The link's heartbeat: sends, RSSI sampling and reconnection all happen
     // here, off the sensor clock. Nothing downstream of the engine owns a timer.
     if (link != null) unawaited(link.tick(engine.now));
+
+    // Our half of the global solution, on the same clock and for the same
+    // reason. Rate-limited inside, and a no-op whenever GNSS is off or the link
+    // is not up.
+    _maybeBroadcastGnss(engine.now);
 
     // The handshake's heartbeat, on the same clock and for the same reason.
     if (uwb != null) unawaited(uwb.tick(engine.now));

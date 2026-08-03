@@ -12,6 +12,7 @@ import 'events.dart';
 import 'fusion/ble_range.dart';
 import 'fusion/relative_ekf.dart';
 import 'fusion/rendezvous.dart';
+import 'gnss/global_locator.dart';
 import 'model.dart';
 import 'pdr/heading_tracker.dart';
 import 'pdr/pdr_engine.dart';
@@ -48,6 +49,17 @@ class Engine {
   /// would be scoring a run it had itself steered.
   late final GpsTruth gpsTruth;
 
+  /// The other way of answering the same question: both phones' absolute
+  /// coordinates, differenced.
+  ///
+  /// Runs in parallel with the dead-reckoned solution rather than inside it, and
+  /// that separation is deliberate on both sides. The filter stays a pure
+  /// function of steps and radio, so [gpsTruth] keeps scoring something GPS has
+  /// never touched; and the global answer stays free of anything that
+  /// accumulates, so it is worth falling back on in the first place. The choice
+  /// between the two is made once, at [snapshot].
+  late final GlobalLocator global;
+
   /// Where the peer is relative to us, and how far the two phones' frames have
   /// rotated apart. See [RelativeEkf] for why this is one filter over the
   /// relationship rather than two positions that get subtracted.
@@ -73,6 +85,7 @@ class Engine {
       maxAccuracyM: this.config.gpsMaxAccuracyM,
       windowSpan: this.config.gpsFitWindow,
     );
+    global = GlobalLocator(config: this.config.gnss);
     fusion = RelativeEkf(config: this.config.fusion);
     rendezvous = RendezvousDetector(
       rssiThreshold: this.config.rendezvousRssiThreshold,
@@ -108,6 +121,7 @@ class Engine {
   BaroEvent? _lastBaro;
   AttitudeEvent? _lastAttitude;
   GpsEvent? _lastGps;
+  PeerGpsEvent? _lastPeerGps;
 
   // --- Own dead-reckoned state (populated in Phase 1) -----------------------
 
@@ -170,6 +184,7 @@ class Engine {
   int _baroSamples = 0;
   int _attitudeSamples = 0;
   int _gpsSamples = 0;
+  int _peerGpsFixes = 0;
   int _peerPackets = 0;
   int _uwbFixes = 0;
   int _outOfOrder = 0;
@@ -214,6 +229,8 @@ class Engine {
         _onLink(event);
       case PeerPacketEvent():
         _onPeerPacket(event);
+      case PeerGpsEvent():
+        _onPeerGps(event);
       case UwbEvent():
         _onUwb(event);
       case UserActionEvent():
@@ -330,10 +347,32 @@ class Engine {
     // the PDR chain is touched. See [gpsTruth].
     gpsTruth.add(e, estimate: _selfPosition, estimateHeading: _selfHeading);
 
+    // The same fix, to the other consumer. [GlobalLocator] keeps it as *our*
+    // half of the global solution and uses the pairing with the estimate to fit
+    // the rotation between our local frame and true north — which is what makes
+    // a real-world bearing drawable on a screen whose north is arbitrary.
+    //
+    // Note what still does not happen: none of `_selfPosition`, `_selfHeading`
+    // or the PDR chain is touched, and neither is the relative filter. Both
+    // solutions are computed independently and one of them is chosen at
+    // [snapshot]. See [global].
+    global.addSelf(e, estimate: _selfPosition);
+
     // Phase 4: during the calibration walk this fixes the shared origin, solves
     // the heading offset from course-over-ground, and calibrates step length.
     // That is a separate, opt-in path — it must not be folded in here, or the
     // truth track stops being independent of the estimate it scores.
+  }
+
+  /// A fix from the peer's receiver.
+  ///
+  /// Recorded as an event like everything else, so a night walked outdoors
+  /// replays with the global tier engaging at exactly the moments it did on the
+  /// phone. Nothing else in the engine reads it.
+  void _onPeerGps(PeerGpsEvent e) {
+    _peerGpsFixes++;
+    _lastPeerGps = e;
+    global.addPeer(e);
   }
 
   void _onLink(LinkEvent e) {
@@ -684,11 +723,17 @@ class Engine {
 
   // --- Tier -----------------------------------------------------------------
 
-  RangingTier _computeTier() {
+  RangingTier _computeTier({required bool hasGlobal}) {
     final uwbAge = _lastUwbFix == null ? null : _now - _lastUwbFix!;
     if (uwbAge != null && uwbAge <= config.uwbFixValidity.inMicroseconds) {
       return RangingTier.ranged;
     }
+
+    // Below UWB and above everything else. A global fix is worth less than
+    // centimetre ranging and worth more than any amount of dead reckoning,
+    // because unlike dead reckoning its error does not grow — see
+    // [RangingTier.global].
+    if (hasGlobal) return RangingTier.global;
 
     final peerAge = _peerLastSeen == null ? null : _now - _peerLastSeen!;
     if (peerAge == null) return RangingTier.lost;
@@ -706,7 +751,19 @@ class Engine {
   // --- Snapshot -------------------------------------------------------------
 
   /// Builds an immutable snapshot for the UI and the logger.
-  EngineState snapshot() => EngineState(
+  ///
+  /// This is where the two solutions meet. When [global] has an answer it is
+  /// the one reported, because it is the only one whose error does not grow with
+  /// the length of the night; the dead-reckoned estimate carries on underneath
+  /// untouched, ready for the moment the pair walk back indoors, and is still
+  /// reported in full through [EngineState.fusionRelativePosition] so a replay
+  /// can score the two against each other.
+  EngineState snapshot() {
+    final globalFix = global.solve(_now);
+    return _snapshot(globalFix);
+  }
+
+  EngineState _snapshot(GlobalRelative? globalFix) => EngineState(
         now: _now,
         selfCapabilities: selfCapabilities,
         sessionActive: _sessionActive,
@@ -733,12 +790,22 @@ class Engine {
         // Null until something has tied the two frames together. Reporting the
         // filter's mean before that would put the peer confidently at the origin
         // — a specific, wrong answer dressed as an estimate.
-        relativePosition: fusion.anchored ? fusion.relativePosition : null,
-        relativeSigmaM: fusion.positionSigmaM,
+        relativePosition: globalFix != null
+            ? globalFix.vectorLocal
+            : (fusion.anchored ? fusion.relativePosition : null),
+        relativeSigmaM:
+            globalFix != null ? globalFix.sigmaM : fusion.positionSigmaM,
+        // Kept alongside, never replaced. The dead-reckoned answer is what the
+        // pair fall back *to* when the sky goes away, and the gap between the
+        // two while both exist is the only free measurement of how far the
+        // filter has drifted that does not need a walk to collect.
+        fusionRelativePosition: fusion.anchored ? fusion.relativePosition : null,
+        fusionRelativeSigmaM: fusion.positionSigmaM,
+        globalRelative: globalFix,
         frameOffsetRad: fusion.frameOffsetRad,
         frameOffsetSigmaRad: fusion.frameOffsetSigmaRad,
         relativeAltitudeM: _relativeAltitudeM,
-        tier: _computeTier(),
+        tier: _computeTier(hasGlobal: globalFix != null),
         linkState: _linkState,
         rssi: _rssi,
         lastRendezvous: _lastRendezvous,
@@ -758,6 +825,7 @@ class Engine {
         // taken between fixes — which is nearly all of them.
         gpsComparison: gpsTruth.comparison,
         lastGpsFixTime: _lastGps?.t,
+        lastPeerGpsFixTime: _lastPeerGps?.t,
         stats: EngineStats(
           imuSamples: _imuSamples,
           magSamples: _magSamples,
@@ -765,6 +833,7 @@ class Engine {
           baroSamples: _baroSamples,
           attitudeSamples: _attitudeSamples,
           gpsSamples: _gpsSamples,
+          peerGpsFixes: _peerGpsFixes,
           peerPackets: _peerPackets,
           uwbFixes: _uwbFixes,
           outOfOrderEvents: _outOfOrder,
@@ -788,4 +857,5 @@ class Engine {
   BaroEvent? get lastBaro => _lastBaro;
   AttitudeEvent? get lastAttitude => _lastAttitude;
   GpsEvent? get lastGps => _lastGps;
+  PeerGpsEvent? get lastPeerGps => _lastPeerGps;
 }

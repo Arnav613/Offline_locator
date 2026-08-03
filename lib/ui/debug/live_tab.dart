@@ -861,8 +861,10 @@ class _RelativeCard extends StatelessWidget {
     final d = state.distanceM;
     final held = state.rendezvousHeldFor;
     final stats = state.stats;
-    final linked =
-        state.tier == RangingTier.linked || state.tier == RangingTier.ranged;
+    final linked = state.tier == RangingTier.linked ||
+        state.tier == RangingTier.ranged ||
+        state.tier == RangingTier.global;
+    final global = state.globalRelative;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -888,6 +890,25 @@ class _RelativeCard extends StatelessWidget {
               '${_deg(state.frameOffsetRad)}'
                   '  ±${_deg(state.frameOffsetSigmaRad)}'
             ),
+            // The two solutions, side by side. Which one is on screen is the
+            // tier; what the other one says at the same moment is the only free
+            // measurement of drift there is.
+            (
+              'source',
+              global == null
+                  ? 'dead reckoning  (peer fixes ${stats.peerGpsFixes})'
+                  : 'GNSS  · fix ±${global.worstAccuracyM.toStringAsFixed(0)} m'
+                      '  · north ${_deg(global.frameRotationRad)}'
+                      ' ±${_deg(global.frameRotationSigmaRad)}'
+            ),
+            if (global != null)
+              (
+                'dead reckoning says',
+                state.fusionRelativePosition == null
+                    ? 'not anchored'
+                    : '${state.fusionRelativePosition!.norm.toStringAsFixed(1)} m'
+                        '  · ${state.fusionDriftM!.toStringAsFixed(1)} m adrift'
+              ),
             (
               'last correction',
               state.lastFusionUpdate?.name ?? 'none',

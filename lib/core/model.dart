@@ -45,6 +45,17 @@ enum RangingTier {
   /// both UWB-capable, in range. Also silently recalibrates the PDR heading offset.
   ranged,
 
+  /// Both phones under a sky, exchanging absolute coordinates. The vector
+  /// between them is measured rather than accumulated, so it does not care how
+  /// long the night has been or when the pair last met.
+  ///
+  /// Ranked below [ranged] because UWB is centimetres against GNSS's metres, and
+  /// above [linked] because a few metres that never grow beats dead reckoning
+  /// that has been drifting since the last rendezvous. Available only outdoors,
+  /// which is exactly where dead reckoning is least needed and most easily
+  /// checked — see [GlobalLocator].
+  global,
+
   /// BLE connected, exchanging dead-reckoned coordinates. The default, and the
   /// only tier available for cross-platform pairs. Must be good enough alone.
   linked,
@@ -69,11 +80,13 @@ class DeviceCapabilities {
   /// track to score dead reckoning against.
   ///
   /// Deliberately **not** carried in the BLE state packet, unlike every other
-  /// flag here. Byte 14 is full, and more to the point the peer has no use for
-  /// it: UWB and barometer are negotiated because they gate shared features,
-  /// whereas GPS is a measurement harness that runs on one phone and changes
-  /// nothing about the pair. Decoding a packet therefore always yields false —
-  /// correct, because a peer's GPS is not our business. Do not spend a bit on it.
+  /// flag here. Byte 14 is full, and there is nothing for the flag to do: since
+  /// the global tier landed the peer's GNSS is very much our business, but it
+  /// announces itself by arriving. A [ControlFrameType.gnssFix] frame is proof
+  /// the other end has a fix; a capability bit would only ever be a claim that
+  /// one might turn up, and the receiving code has to handle its absence either
+  /// way. Decoding a packet therefore always yields false. Do not spend a bit
+  /// on it.
   final bool hasGps;
 
   /// Platform identifier. UWB ranging only works between two devices on the

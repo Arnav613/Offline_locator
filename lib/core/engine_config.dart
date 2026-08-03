@@ -1,4 +1,5 @@
 import 'fusion/fusion_config.dart';
+import 'gnss/global_locator.dart';
 import 'pdr/pdr_config.dart';
 
 /// Tunable constants for the estimation core.
@@ -100,6 +101,17 @@ class EngineConfig {
   /// rate — are solved over.
   final Duration gpsFitWindow;
 
+  // --- Global (GNSS) solution -----------------------------------------------
+
+  /// When both phones can see satellites, the vector between them is measured
+  /// instead of dead-reckoned. See [GnssConfig] and [GlobalLocator].
+  ///
+  /// Separate from [gpsMaxAccuracyM] and friends above, which govern the truth
+  /// track. Those decide what is good enough to *score* dead reckoning against;
+  /// these decide what is good enough to *replace* it, and the second bar is far
+  /// lower than the first.
+  final GnssConfig gnss;
+
   /// Whether signal strength may act as a range measurement at all.
   ///
   /// A kill switch rather than a preference. RSSI is the only input to the
@@ -148,5 +160,6 @@ class EngineConfig {
     this.gpsInterval = const Duration(seconds: 1),
     this.gpsMaxAccuracyM = 15.0,
     this.gpsFitWindow = const Duration(seconds: 60),
+    this.gnss = const GnssConfig(),
   });
 }
