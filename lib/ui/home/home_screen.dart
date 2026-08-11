@@ -359,8 +359,10 @@ class _PeerCard extends StatelessWidget {
     final remaining = session.remaining();
     // Under an hour is worth flagging, because re-pairing needs both phones in
     // the same place — which is exactly what you do not have when you are using
-    // this app.
-    final expiringSoon = remaining < const Duration(hours: 1);
+    // this app. Null means the pairing does not expire at all, which is the
+    // ordinary case now and is the one thing that is never worth flagging.
+    final expiringSoon =
+        remaining != null && remaining < const Duration(hours: 1);
 
     return AppCard(
       padding: const EdgeInsets.all(Spacing.lg),
@@ -400,7 +402,13 @@ class _PeerCard extends StatelessWidget {
                     ),
                     const SizedBox(width: Spacing.xxs),
                     Text(
-                      'Expires in ${_remaining(remaining)}',
+                      // A pairing that never expires says so plainly rather
+                      // than hiding the row: "how long does this last" is a
+                      // question the card is here to answer, and silence reads
+                      // as an oversight.
+                      remaining == null
+                          ? 'Paired until you end it'
+                          : 'Expires in ${_remaining(remaining)}',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: expiringSoon
                             ? context.appColors.statusDegraded

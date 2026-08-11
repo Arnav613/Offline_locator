@@ -325,13 +325,18 @@ String tierLabel(RangingTier tier) => switch (tier) {
 
 /// One sentence saying what the tier actually means, for the places that have
 /// room for it — the detail sheet and the hub card.
+///
+/// These describe where the **direction** comes from, which is what the tier
+/// names. The distance can be coming from somewhere else entirely and often is;
+/// the detail sheet says which, because it has the room to be exact and this
+/// does not.
 String tierExplanation(RangingTier tier) => switch (tier) {
       RangingTier.ranged =>
-        'Measuring the distance directly. This is as good as it gets.',
+        'Pointing by radio time-of-flight. This is as good as it gets.',
       RangingTier.global =>
-        'Both phones can see satellites, so this does not drift.',
+        'Both phones can see satellites, so the direction does not drift.',
       RangingTier.linked =>
-        'Connected. Tracking by counting steps, corrected by signal strength.',
+        'Connected. Pointing by counting steps, corrected by signal strength.',
       RangingTier.stale => 'Out of range. Showing the last thing we knew.',
       RangingTier.lost => 'Nothing recent enough to show.',
     };

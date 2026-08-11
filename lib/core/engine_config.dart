@@ -39,6 +39,14 @@ class EngineConfig {
 
   /// Both phones must read as still for this long before an automatic rendezvous
   /// reset is proposed, so that brushing past each other does not trigger one.
+  ///
+  /// Not the only thing standing between the pair and a reset, and on its own
+  /// not even the binding one. `Engine._applyAutoTogether` also demands
+  /// `BleRangeEstimator.stable`, which needs [BleRangeConfig.minSamples]
+  /// readings inside its window — so the true detection time is the larger of
+  /// this and `minSamples * BleLinkConfig.rssiInterval`. Shortening this alone
+  /// changes the number and not the behaviour; the two have to move together,
+  /// which is why they were both cut when this was reduced from five seconds.
   final Duration rendezvousStillDuration;
 
   /// Shortest gap between an accepted rendezvous and the next automatic
@@ -128,6 +136,27 @@ class EngineConfig {
   /// app behaves as it always has — it proposes, and waits.
   final bool autoRendezvousEnabled;
 
+  /// How far apart signal strength and the satellites must be before the
+  /// satellites are withheld, measured in the *radio's* sigmas. See
+  /// `Engine._satellitesContradicted` for why the satellite figure is
+  /// deliberately not in that denominator.
+  ///
+  /// Three, which is loose on purpose. This is a veto rather than a weighting,
+  /// and a veto that fires on an ordinary disagreement would throw away the
+  /// source that does not drift — the one thing satellites are in the app for.
+  /// At three sigma the two sources are not disagreeing about a distance any
+  /// more, they are disagreeing about which of them is measuring one.
+  final double satelliteVetoSigmas;
+
+  /// How good a signal-strength reading has to be before it is allowed to veto
+  /// anything, metres of its own sigma.
+  ///
+  /// Beyond a few metres BLE's own multipath term swamps it (see
+  /// [BleRangeConfig.multipathSigmaPerM2]) and it is in no position to correct
+  /// anyone. Its authority here is confined to the regime where it is genuinely
+  /// the best distance in the app: close.
+  final double satelliteVetoMaxBleSigmaM;
+
   const EngineConfig({
     this.pdr = const PdrConfig(),
     this.fusion = const FusionConfig(),
@@ -135,7 +164,7 @@ class EngineConfig {
     this.peerPacketValidity = const Duration(seconds: 5),
     this.staleValidity = const Duration(minutes: 3),
     this.rendezvousRssiThreshold = -45,
-    this.rendezvousStillDuration = const Duration(seconds: 5),
+    this.rendezvousStillDuration = const Duration(seconds: 2),
     this.rendezvousReArmInterval = const Duration(minutes: 1),
     this.bleRangingEnabled = true,
     this.autoRendezvousEnabled = true,
@@ -161,5 +190,7 @@ class EngineConfig {
     this.gpsMaxAccuracyM = 15.0,
     this.gpsFitWindow = const Duration(seconds: 60),
     this.gnss = const GnssConfig(),
+    this.satelliteVetoSigmas = 3.0,
+    this.satelliteVetoMaxBleSigmaM = 3.0,
   });
 }

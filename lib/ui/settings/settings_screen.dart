@@ -28,12 +28,27 @@ class SettingsScreen extends StatelessWidget {
   /// so this screen stays a pure function of its inputs.
   final String version;
 
+  /// The way back to the hub.
+  ///
+  /// Has to be an explicit button rather than the one `AppBar` puts there for
+  /// free, because this screen is a *stage* and not a pushed route — see the
+  /// stage machine in `ui/app.dart`. With no `Navigator` entry underneath it
+  /// there is nothing for `AppBar` to offer to pop, so it draws no leading
+  /// widget at all.
+  ///
+  /// On Android that was survivable: the system back gesture reaches `PopScope`,
+  /// which sends the stage home. iOS has no system back at all here — the
+  /// edge-swipe only pops real routes, and there are none — so without this the
+  /// only way out of Settings on an iPhone was to kill the app.
+  final VoidCallback? onBack;
+
   const SettingsScreen({
     super.key,
     required this.settings,
     required this.onChanged,
     this.session,
     this.version = '1.0.0',
+    this.onBack,
   });
 
   @override
@@ -41,11 +56,34 @@ class SettingsScreen extends StatelessWidget {
     final theme = Theme.of(context);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Settings')),
+      appBar: AppBar(
+        title: const Text('Settings'),
+        leading: onBack == null
+            ? null
+            : IconButton(
+                onPressed: onBack,
+                // The platform's own idiom: a chevron on iOS, an arrow on
+                // Android. `Icons.adaptive.arrow_back` is exactly this and
+                // costs nothing.
+                icon: Icon(Icons.adaptive.arrow_back),
+                tooltip: 'Back',
+              ),
+      ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(
             Spacing.md, Spacing.xs, Spacing.md, Spacing.xl),
         children: [
+          const SectionHeader(
+            title: 'You',
+            subtitle: 'What your friend\'s phone calls you.',
+          ),
+          AppCard(
+            child: _NameField(
+              name: settings.userName,
+              onChanged: (v) => onChanged(settings.copyWith(userName: v)),
+            ),
+          ),
+          const SizedBox(height: Spacing.lg),
           const SectionHeader(title: 'Appearance'),
           AppCard(
             child: Column(
@@ -122,6 +160,33 @@ class SettingsScreen extends StatelessWidget {
           ),
           const SectionGap(),
           const SectionHeader(
+            title: 'Tracking',
+            subtitle: 'How the two phones work out where each other are.',
+          ),
+          AppCard(
+            padding: const EdgeInsets.symmetric(vertical: Spacing.xxs),
+            child: SwitchListTile(
+              value: settings.useSatellites,
+              onChanged: (v) => onChanged(settings.copyWith(useSatellites: v)),
+              title: const Text('Use satellites outdoors'),
+              subtitle: Text(
+                settings.useSatellites
+                    // The property worth naming, because it is the one thing no
+                    // other source in the app has: it does not get worse.
+                    ? 'When you can both see the sky, the distance between you '
+                        'is measured rather than counted from your steps — so '
+                        'it does not drift the longer the night goes on. Turn '
+                        'off to save battery on a night entirely indoors. Both '
+                        'phones need this on.'
+                    : 'Off. Everything comes from your steps and the radio, '
+                        'which drifts further from the last time you met.',
+              ),
+              secondary: const Icon(Icons.satellite_alt),
+            ),
+          ),
+          const SectionGap(),
+
+          const SectionHeader(
             title: 'Developer',
             subtitle: 'What the estimator is actually doing.',
           ),
@@ -158,6 +223,73 @@ class SettingsScreen extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The one editable string in the app.
+///
+/// A [StatefulWidget] rather than a bare [TextField] wired straight to
+/// [onChanged], because the field owns a controller and a controller rebuilt on
+/// every keystroke resets the cursor to the start — which makes the field
+/// unusable in exactly the way that is easy to miss when typing short names in
+/// a simulator.
+///
+/// Committed on blur and on submit rather than per keystroke, so a half-typed
+/// name is never the one written to disk or announced to the peer.
+class _NameField extends StatefulWidget {
+  final String name;
+  final ValueChanged<String> onChanged;
+
+  const _NameField({required this.name, required this.onChanged});
+
+  @override
+  State<_NameField> createState() => _NameFieldState();
+}
+
+class _NameFieldState extends State<_NameField> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.name);
+  final FocusNode _focus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    _focus.addListener(() {
+      if (!_focus.hasFocus) _commit();
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _commit() {
+    final trimmed = _controller.text.trim();
+    if (trimmed != widget.name) widget.onChanged(trimmed);
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.all(Spacing.md),
+        child: TextField(
+          controller: _controller,
+          focusNode: _focus,
+          textCapitalization: TextCapitalization.words,
+          textInputAction: TextInputAction.done,
+          // The wire format truncates anyway (see PeerNameFrame); stopping the
+          // typing at the same place means what you see is what they get.
+          maxLength: 24,
+          onSubmitted: (_) => _commit(),
+          decoration: const InputDecoration(
+            labelText: 'Your name',
+            hintText: 'Arnav',
+            helperText: 'Sent to your friend once you are connected.',
+            counterText: '',
+          ),
+        ),
+      );
 }
 
 class _About extends StatelessWidget {

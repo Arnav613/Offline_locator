@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/engine_state.dart';
+import '../../core/fusion/source_selection.dart';
 import '../../core/model.dart';
 import '../../session/app_settings.dart';
 import '../design/design.dart';
@@ -236,6 +237,43 @@ class _Confidence extends StatelessWidget {
   }
 }
 
+/// Who is supplying each half of the answer, in one line.
+///
+/// Worth stating at the top of the list rather than leaving to be inferred from
+/// the rows below it, because the interesting cases are the mixed ones: the two
+/// quantities are chosen independently, and "the distance is from Bluetooth,
+/// the direction is from satellites" is a real state that no single row can
+/// describe.
+class _Attribution extends StatelessWidget {
+  final EngineState state;
+
+  const _Attribution({required this.state});
+
+  /// Plain words for a source. The enum names are not the point — a user does
+  /// not need to know the app calls dead reckoning `steps` internally, only
+  /// that their footsteps are what is being counted.
+  static String _name(EstimateSource? s) => switch (s) {
+        EstimateSource.uwb => 'ultra-wideband',
+        EstimateSource.satellites => 'satellites',
+        EstimateSource.radio => 'Bluetooth',
+        EstimateSource.steps => 'your steps',
+        null => 'nothing yet',
+      };
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Text(
+        'Distance from ${_name(state.rangeSource)} · '
+        'direction from ${_name(state.bearingSource)}.',
+        style: theme.textTheme.bodyMedium,
+      ),
+    );
+  }
+}
+
 /// Which inputs are contributing right now.
 ///
 /// The list is fixed rather than filtered so absence is visible. A user who can
@@ -252,33 +290,58 @@ class _Sources extends StatelessWidget {
     final caps = state.selfCapabilities;
     final connected = state.linkState == LinkState.connected;
 
+    // Which half of the answer each source is actually supplying. Keyed off the
+    // sources rather than the tier, because the tier now names only where the
+    // *direction* came from — so a radio carrying the distance would otherwise
+    // report itself as idle while it was doing the work.
+    final uwbRange = state.rangeSource == EstimateSource.uwb;
+    final uwbBearing = state.bearingSource == EstimateSource.uwb;
+
     return Column(
       children: [
+        _Attribution(state: state),
+        const Divider(),
         StatusRow(
           status: !caps.hasUwb
               ? HealthStatus.unsupported
-              : state.tier == RangingTier.ranged
+              : uwbRange || uwbBearing
                   ? HealthStatus.ok
                   : HealthStatus.unknown,
           label: 'Ultra-wideband',
           detail: !caps.hasUwb
               ? 'This phone does not have it. Nothing is wrong — most do not.'
-              : state.tier == RangingTier.ranged
+              : uwbRange && uwbBearing
                   ? 'Measuring the distance directly, to within centimetres.'
-                  : 'Available, but not ranging at the moment.',
+                  : uwbRange
+                      // The pocket case. The radio would not give a direction,
+                      // which is also the reason its distance is trusted less.
+                      ? 'Measuring the distance, but it cannot work out a '
+                          'direction — usually a phone in a pocket.'
+                      : uwbBearing
+                          ? 'Giving the direction.'
+                          : 'Available, but not ranging at the moment.',
         ),
         const Divider(),
         StatusRow(
-          status: state.globalActive
+          status: state.rangeFromSatellites || state.bearingFromSatellites
               ? HealthStatus.ok
               : caps.hasGps
                   ? HealthStatus.unknown
                   : HealthStatus.unsupported,
           label: 'Satellites',
-          detail: state.globalActive
+          detail: state.bearingFromSatellites
               ? 'Both phones can see the sky, so this estimate does not drift.'
-              : 'No fix on both phones — normal indoors, and what everything '
-                  'else here is for.',
+              : state.rangeFromSatellites
+                  // Distance without direction: the rotation from this phone's
+                  // frame to true north is fitted from walking, so standing
+                  // still leaves the gap known and the direction not.
+                  ? 'Both phones can see the sky, so the distance does not '
+                      'drift. Walk a few steps and the direction will follow.'
+                  : state.globalActive
+                      ? 'Both phones have a fix, but the step count is more '
+                          'precise right now.'
+                      : 'No fix on both phones — normal indoors, and what '
+                          'everything else here is for.',
         ),
         const Divider(),
         StatusRow(
@@ -367,9 +430,12 @@ class _Drift extends StatelessWidget {
           ),
         const SizedBox(height: Spacing.xs),
         Text(
-          state.globalActive
+          state.rangeFromSatellites && state.bearingFromSatellites
               // Worth saying out loud, because it changes what the number
-              // means rather than only how big it is.
+              // means rather than only how big it is. Both halves have to be
+              // coming from satellites to claim nothing is drifting — a
+              // step-counted direction beside a satellite distance is very much
+              // still drifting, in the half that decides where the arrow points.
               ? 'Both phones can see satellites, so nothing here is drifting '
                   'right now.'
               : since == null

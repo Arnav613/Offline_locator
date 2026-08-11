@@ -12,6 +12,7 @@ import 'events.dart';
 import 'fusion/ble_range.dart';
 import 'fusion/relative_ekf.dart';
 import 'fusion/rendezvous.dart';
+import 'fusion/source_selection.dart';
 import 'gnss/global_locator.dart';
 import 'model.dart';
 import 'pdr/heading_tracker.dart';
@@ -65,6 +66,29 @@ class Engine {
   /// relationship rather than two positions that get subtracted.
   late final RelativeEkf fusion;
 
+  /// The same filter with the radios unplugged: dead reckoning and the user's
+  /// own anchors, and nothing else.
+  ///
+  /// Exists purely so the comparison view can answer "what do the steps alone
+  /// say", which [fusion] cannot: that filter is corrected by BLE range, by UWB
+  /// range and azimuth, and by the automatic together-detection, so reading it
+  /// as the step-only answer would be comparing Bluetooth against itself.
+  ///
+  /// Fed exactly the prediction steps — [RelativeEkf.predictSelf] from our own
+  /// PDR, [RelativeEkf.predictPeer] from the peer's — plus the three corrections
+  /// a human asks for by pressing something: rendezvous, align, walk-together.
+  /// Those are not measurements from a sensor; they are the user asserting a
+  /// geometry, and without at least one of them this filter is unanchored and
+  /// says nothing at all. That silence is honest and is the point.
+  ///
+  /// Deliberately *not* fed the automatic together-detection in
+  /// [_applyAutoTogether], which is triggered by signal strength and would put
+  /// the radio back in through the anchor.
+  ///
+  /// Never consulted by [snapshot]'s own selection. It is a shadow, and the
+  /// answer on the screen does not depend on it.
+  late final RelativeEkf stepsOnly;
+
   /// Watches for the pair being in the same place. Proposes; never applies.
   late final RendezvousDetector rendezvous;
 
@@ -87,6 +111,7 @@ class Engine {
     );
     global = GlobalLocator(config: this.config.gnss);
     fusion = RelativeEkf(config: this.config.fusion);
+    stepsOnly = RelativeEkf(config: this.config.fusion);
     rendezvous = RendezvousDetector(
       rssiThreshold: this.config.rendezvousRssiThreshold,
       stillDuration: this.config.rendezvousStillDuration,
@@ -139,6 +164,10 @@ class Engine {
   int? _rssi;
   Micros? _lastUwbFix;
 
+  /// The last UWB report, kept so [snapshot] can offer it as a candidate and
+  /// judge its health from whether the radio resolved a direction on it.
+  UwbEvent? _lastUwb;
+
   // --- Relative estimate ----------------------------------------------------
 
   double? _relativeAltitudeM;
@@ -151,6 +180,12 @@ class Engine {
 
   int _autoTogetherCount = 0;
   int _bleRangeApplied = 0;
+
+  /// Times a satellite fix pair was withheld because signal strength
+  /// contradicted it. Counted so "the sky was never good enough" and "the sky
+  /// was fine and the answer was wrong anyway" are distinguishable afterwards
+  /// from the log alone — they look identical on screen.
+  int _satelliteVetoes = 0;
 
   /// The peer's last packet, kept so the *change* between packets can be taken.
   ///
@@ -213,6 +248,7 @@ class Engine {
     // rather than with events. Charged here, once, before any handler can use a
     // covariance that has not been brought up to date.
     fusion.driftTo(_now);
+    stepsOnly.driftTo(_now);
 
     switch (event) {
       case ImuEvent():
@@ -288,10 +324,9 @@ class Engine {
       // conservative on the return leg and correct on the way out.
       final sigmaAfter = pdr.positionSigma;
       final growth = sigmaAfter * sigmaAfter - sigmaBefore * sigmaBefore;
-      fusion.predictSelf(
-        displacement.delta,
-        varianceM2: math.max(displacement.varianceM2, growth),
-      );
+      final variance = math.max(displacement.varianceM2, growth);
+      fusion.predictSelf(displacement.delta, varianceM2: variance);
+      stepsOnly.predictSelf(displacement.delta, varianceM2: variance);
     }
 
     final heading = pdr.heading;
@@ -409,6 +444,17 @@ class Engine {
         sigmaM: r.sigmaM, gateSigmas: config.fusion.bleGateSigmas)) {
       _bleRangeApplied++;
     }
+
+    // Counted here rather than where the veto is applied, and the distinction
+    // is not cosmetic: `snapshot()` is a pure query its callers run at whatever
+    // rate suits them — `LiveSession` calls it several times in a row — so a
+    // counter incremented from the candidate list would tally *snapshots* and
+    // would not survive a replay producing identical state. This path runs once
+    // per reading.
+    final globalFix = global.solve(_now);
+    if (globalFix != null && _satellitesContradicted(globalFix)) {
+      _satelliteVetoes++;
+    }
   }
 
   void _onPeerPacket(PeerPacketEvent e) {
@@ -470,18 +516,18 @@ class Engine {
         previous.positionSigma * previous.positionSigma;
     final sigma = grown > 0 ? math.sqrt(grown) : 0.0;
 
-    fusion.predictPeer(
-      current.position - previous.position,
-      sigmaM: sigma,
-      dtSeconds: dt / kMicrosPerSecond,
-    );
+    final hop = current.position - previous.position;
+    final dtSeconds = dt / kMicrosPerSecond;
+    fusion.predictPeer(hop, sigmaM: sigma, dtSeconds: dtSeconds);
+    stepsOnly.predictPeer(hop, sigmaM: sigma, dtSeconds: dtSeconds);
   }
 
   void _onUwb(UwbEvent e) {
     _uwbFixes++;
     _lastUwbFix = e.t;
+    _lastUwb = e;
 
-    fusion.updateUwbRange(e.t, e.distanceM);
+    fusion.updateUwbRange(e.t, e.distanceM, sigmaM: _uwbRangeSigma(e));
 
     // The radio reports azimuth in *our device frame*; the filter wants a
     // bearing in our local frame, so our own heading has to be added — and its
@@ -501,6 +547,46 @@ class Engine {
       }
     }
   }
+
+  /// Whether the radio resolved a direction on this fix.
+  ///
+  /// This is the platform's own verdict on the geometry, not an inference of
+  /// ours: `NINearbyObject.direction` goes nil on iOS and `position.azimuth`
+  /// goes null on Android when the stack cannot resolve arrival angle. In normal
+  /// use the commonest cause is the phone being stowed, and it is the only free
+  /// indication the radio gives that the path it just timed was not the direct
+  /// one. See [FusionConfig.uwbBlockedRangeSigmaM].
+  static bool _uwbResolved(UwbEvent e) => e.azimuthRad != null;
+
+  /// Whether this fix is good enough to outrank a satellite pair.
+  ///
+  /// Two conditions, and both are needed. The radio must have resolved a
+  /// direction, which is its own verdict on whether it timed the direct path —
+  /// see [_uwbResolved]. And the pair must be close, because a resolved azimuth
+  /// stops being evidence of a clean path at range: phone angle-of-arrival is
+  /// specified for a few metres and degrades sharply beyond, so a value that far
+  /// out is something the stack still returns rather than something it stands
+  /// behind.
+  ///
+  /// Inside both, UWB is the best measurement in the app by an order of
+  /// magnitude and this is the final approach — the last few metres of finding
+  /// someone, where a ten-metre satellite figure is no use at all. Outside
+  /// either, satellites win, because their error does not depend on where the
+  /// phone is being carried and cannot quietly go wrong.
+  bool _uwbHealthy(UwbEvent e) =>
+      _uwbResolved(e) && e.distanceM <= config.fusion.uwbTrustDistanceM;
+
+  /// What a UWB distance is actually worth, metres.
+  ///
+  /// A body absorbs 10-30 dB at UWB frequencies. When the direct path falls
+  /// below the detection threshold the receiver times a reflection instead, and
+  /// the number that comes back is not noisy but systematically **long** — the
+  /// same one-sided failure BLE attenuation has, which is why the two are now
+  /// gated the same way. Charging the line-of-sight sigma to a reading like that
+  /// is what let a pocketed phone outrank a GNSS fix that was right.
+  double _uwbRangeSigma(UwbEvent e) => _uwbResolved(e)
+      ? config.fusion.uwbRangeSigmaM
+      : config.fusion.uwbBlockedRangeSigmaM;
 
   /// Feeds the detector everything it watches. Called from the sensor path as
   /// well as the link path, so that a peer going quiet breaks the hold on the
@@ -601,7 +687,11 @@ class Engine {
   /// gets drawn.
   void _applyAlignment(Micros t) {
     if (!pdr.alignHeading(t)) return;
-    fusion.applyFrameAlignment(config.pdr.heading.alignSigma * math.sqrt2);
+    final sigma = config.pdr.heading.alignSigma * math.sqrt2;
+    fusion.applyFrameAlignment(sigma);
+    // A gesture, not a measurement — so the shadow filter takes it too. See
+    // [stepsOnly] for which corrections it is and is not entitled to.
+    stepsOnly.applyFrameAlignment(sigma);
     _lastAlignment = t;
   }
 
@@ -618,6 +708,9 @@ class Engine {
   void _applyRendezvous(Micros t) {
     _lastRendezvous = t;
     fusion.updateRendezvous(t);
+    // The user pressed the button, so this is the one anchor the shadow filter
+    // is allowed. [_applyAutoTogether] deliberately does not do the same.
+    stepsOnly.updateRendezvous(t);
     rendezvous.accepted(t);
     _relativeAltitudeM = 0;
     _observeCalibration(t);
@@ -699,11 +792,14 @@ class Engine {
 
     if (selfStart == null || peerStart == null || peerNow == null) return;
 
+    final selfDelta = _selfPosition - selfStart;
+    final peerDelta = peerNow - peerStart;
     _walkTogetherApplied = fusion.updateWalkTogether(
       t,
-      selfDelta: _selfPosition - selfStart,
-      peerDelta: peerNow - peerStart,
+      selfDelta: selfDelta,
+      peerDelta: peerDelta,
     );
+    stepsOnly.updateWalkTogether(t, selfDelta: selfDelta, peerDelta: peerDelta);
   }
 
   /// Relative altitude from the pressure difference, ~12 Pa per metre.
@@ -721,20 +817,303 @@ class Engine {
     _relativeAltitudeM = (ours - theirs) / pascalsPerMetre;
   }
 
+  // --- Source selection -----------------------------------------------------
+
+  /// Every distance any source is currently entitled to state.
+  ///
+  /// Offered best-ranked first, which only decides exact ties. What decides
+  /// everything else is the sigma each source attaches, so the interesting work
+  /// here is not the ordering but the *eligibility*: a source outside the regime
+  /// where it can be believed either inflates its own sigma honestly or does not
+  /// appear in this list at all. See [RelativeSolution] for why a stated
+  /// uncertainty is a better selector than a fixed table.
+  List<RangeCandidate> _rangeCandidates(GlobalRelative? globalFix) => [
+        ?_uwbRange(globalFix, applyVeto: true),
+        ?_satelliteRange(globalFix, applyVeto: true),
+        ?_radioRange(),
+        ?_stepsRange(fusion),
+      ];
+
+  /// Every direction any source is currently entitled to state, as a bearing in
+  /// our own local frame.
+  List<BearingCandidate> _bearingCandidates(GlobalRelative? globalFix) => [
+        ?_uwbBearing(globalFix, applyVeto: true),
+        ?_satelliteBearing(globalFix),
+        ?_stepsBearing(fusion),
+      ];
+
+  /// What time-of-flight is currently willing to state about the distance.
+  ///
+  /// [applyVeto] carries the cross-source rule, and only that rule: with it on,
+  /// an unhealthy reading stands aside for a satellite fix entirely rather than
+  /// merely pricing itself higher. That distinction has to be a veto, because a
+  /// sigma alone does not do what was asked — an inflated 5 m still beats a pair
+  /// of 5 m fixes added in quadrature, so an unhealthy reading would keep
+  /// winning on the arithmetic. See [_uwbHealthy].
+  ///
+  /// The comparison view passes false, because a panel that goes blank whenever
+  /// *another* source is working cannot show the disagreement it exists to show.
+  /// The sigma is unaffected either way, so a blocked reading still appears
+  /// there with an honestly enormous plus-or-minus rather than a flattering one.
+  RangeCandidate? _uwbRange(GlobalRelative? globalFix,
+      {required bool applyVeto}) {
+    final uwb = _freshUwb();
+    if (uwb == null) return null;
+    if (applyVeto && !_uwbHealthy(uwb) && globalFix != null) return null;
+    return RangeCandidate(
+      EstimateSource.uwb,
+      uwb.distanceM,
+      _uwbRangeSigma(uwb),
+    );
+  }
+
+  /// Both phones' fixes, differenced.
+  ///
+  /// The separation sigma, not the whole-vector one: a rotation error moves
+  /// where the peer is drawn and not how far away they are.
+  ///
+  /// [applyVeto] carries the cross-source rule and follows the same convention
+  /// as [_uwbRange] — the comparison view passes false so the satellites panel
+  /// keeps showing what the satellites said even when they lost. See
+  /// [_satellitesContradicted].
+  RangeCandidate? _satelliteRange(GlobalRelative? globalFix,
+      {required bool applyVeto}) {
+    if (globalFix == null) return null;
+    if (applyVeto && _satellitesContradicted(globalFix)) return null;
+    return RangeCandidate(EstimateSource.satellites, globalFix.distanceM,
+        globalFix.separationSigmaM);
+  }
+
+  /// Whether signal strength has caught the satellites out.
+  ///
+  /// ## The case this exists for
+  ///
+  /// Two phones side by side indoors. Both receivers are looking at a strip of
+  /// sky through a roof, both fixes are somewhere in a thirty-metre cloud, and
+  /// the cloud each one lands in is decided by which wall it is reflecting off —
+  /// so the errors are independent and the difference between them is not a
+  /// separation at all. Meanwhile the two radios are ten centimetres apart and
+  /// the received strength says so, unambiguously, to within a metre or two.
+  ///
+  /// A sigma comparison alone does not resolve this, for the same reason it did
+  /// not resolve the blocked-UWB case: both sources state their uncertainty
+  /// honestly and BLE usually does win on the arithmetic — but *usually* is not
+  /// good enough when the loser is wrong by thirty metres and the screen has
+  /// room for one number. And the failure is not symmetric. If they disagree
+  /// this badly, at least one is not measuring what it claims, and the one
+  /// measuring a ten-centimetre gap over a ten-centimetre path is the one to
+  /// keep.
+  ///
+  /// ## Why this is a disagreement test and not a distance cutoff
+  ///
+  /// The tempting version — "ignore satellites below N metres" — is wrong in
+  /// both directions. It would suppress a perfectly good outdoor fix pair that
+  /// happens to read five metres, and it would let a thirty-metre indoor
+  /// reading through untouched, which is the actual complaint. What matters is
+  /// not how far the satellites think the peer is, but whether anything better
+  /// disagrees.
+  ///
+  /// ## Why the test is against the radio's error bar and not the combined one
+  ///
+  /// The obvious form — reject when the gap exceeds a few times
+  /// `sqrt(bleSigma^2 + separationSigma^2)` — was tried first and is inert. The
+  /// satellite figure it would be dividing by is *itself* around thirty metres
+  /// in this regime, so a thirty-metre disagreement sits comfortably inside one
+  /// sigma and nothing is ever rejected. Widening the sigma is not evidence of
+  /// agreement; it is the absence of evidence either way, and folding it into
+  /// the denominator lets a source excuse any error by admitting it might make
+  /// one.
+  ///
+  /// So the comparison is against the radio's uncertainty alone, which is the
+  /// only one here that describes a measurement rather than a shrug. A received
+  /// strength of −55 dBm does not mean "probably somewhere under thirty metres",
+  /// it means the two antennas are a couple of metres apart, and a claim of
+  /// thirty is not compatible with it whatever the claim's own error bar says.
+  ///
+  /// Requires a *stable* BLE window, which is [BleRangeEstimator]'s own verdict
+  /// on whether its samples describe a distance at all — a bouncing channel is
+  /// not entitled to veto anything — and a window good enough to be worth
+  /// listening to ([EngineConfig.satelliteVetoMaxBleSigmaM]).
+  bool _satellitesContradicted(GlobalRelative globalFix) {
+    final ble = _freshBleRange();
+    if (ble == null) return false;
+    if (ble.sigmaM > config.satelliteVetoMaxBleSigmaM) return false;
+
+    final gap = (ble.rangeM - globalFix.distanceM).abs();
+    return gap > config.satelliteVetoSigmas * ble.sigmaM;
+  }
+
+  /// Signal strength, converted to a distance.
+  ///
+  /// No bearing counterpart, ever. Signal strength carries no direction, and
+  /// that is precisely the case per-quantity selection exists to serve: at
+  /// touching distance this is the best distance in the system and it would
+  /// have been discarded for having nothing to say about which way.
+  RangeCandidate? _radioRange() {
+    final ble = _freshBleRange();
+    return ble == null
+        ? null
+        : RangeCandidate(EstimateSource.radio, ble.rangeM, ble.sigmaM);
+  }
+
+  /// What the given relative filter makes the separation.
+  ///
+  /// Takes the filter rather than reading [fusion] directly so the comparison
+  /// view can ask the same question of [stepsOnly] and get an answer with no
+  /// radio in it. Unanchored filters decline, which is the whole reason the
+  /// step-only panel is silent until the user has pressed rendezvous once.
+  RangeCandidate? _stepsRange(RelativeEkf ekf) => ekf.anchored
+      ? RangeCandidate(
+          EstimateSource.steps, ekf.relativePosition.norm, ekf.rangeSigmaM)
+      : null;
+
+  /// The direction time-of-flight is currently willing to state.
+  ///
+  /// Same veto as the range, for the same reason, and gated the same way. A
+  /// resolved azimuth is evidence the path was clean only while the pair are
+  /// close; at forty metres the stack still returns an angle, and it is a value
+  /// rather than a claim.
+  BearingCandidate? _uwbBearing(GlobalRelative? globalFix,
+      {required bool applyVeto}) {
+    final uwb = _freshUwb();
+    final azimuth = uwb?.azimuthRad;
+    if (uwb == null || azimuth == null) return null;
+    if (!_selfHeadingSigma.isFinite) return null;
+    if (applyVeto && !_uwbHealthy(uwb) && globalFix?.vectorLocal != null) {
+      return null;
+    }
+    // The radio reports azimuth in *our device frame*, so our own heading has
+    // to be added — and its uncertainty added with it, or a fix taken while our
+    // heading was adrift would carry that adrift-ness as though it were
+    // precision. Same arithmetic as the filter update in [_onUwb], so the fix
+    // that corrects the filter is the one that can win the selection.
+    final base = config.fusion.uwbAzimuthSigmaRad;
+    return BearingCandidate(
+      EstimateSource.uwb,
+      wrapPi(azimuth + _selfHeading),
+      math.sqrt(base * base + _selfHeadingSigma * _selfHeadingSigma),
+    );
+  }
+
+  /// The direction between the two fixes, rotated onto our own frame.
+  ///
+  /// Null whenever that rotation is unsolved, which is the standing-still case:
+  /// a pair under a sky know their separation perfectly well and cannot say
+  /// which way it points until one of them has walked.
+  BearingCandidate? _satelliteBearing(GlobalRelative? globalFix) {
+    final local = globalFix?.vectorLocal;
+    final rotationSigma = globalFix?.frameRotationSigmaRad;
+    if (globalFix == null || local == null || rotationSigma == null) return null;
+    final distance = globalFix.distanceM;
+    if (distance <= 0) return null;
+    // Two error mechanisms, independent, added in quadrature. The rotation fit
+    // is one. The other is the separation error itself, which becomes a
+    // *bearing* error inversely with distance — two fixes good to 5 m that are
+    // 8 m apart determine the direction between them to about 0.6 rad, however
+    // perfectly the frame rotation was solved. Without this term a satellite
+    // bearing would win at close range on the strength of the fit alone, which
+    // is where it is at its very worst.
+    final spreadRad = globalFix.separationSigmaM / distance;
+    return BearingCandidate(
+      EstimateSource.satellites,
+      local.bearing,
+      math.min(math.pi,
+          math.sqrt(rotationSigma * rotationSigma + spreadRad * spreadRad)),
+    );
+  }
+
+  /// Which way the given relative filter puts the peer. See [_stepsRange].
+  BearingCandidate? _stepsBearing(RelativeEkf ekf) => ekf.anchored
+      ? BearingCandidate(EstimateSource.steps, ekf.relativePosition.bearing,
+          ekf.bearingSigmaRad)
+      : null;
+
+  /// What each source says on its own, with no other source able to silence it.
+  ///
+  /// Not a decomposition of the answer — a set of four parallel answers, one of
+  /// which the selection usually agrees with. Every entry is present, including
+  /// [RelativeSolution.none] for a source that has nothing to say, so a UI can
+  /// render a blank panel for a radio the phone does not have rather than
+  /// silently omitting it.
+  ///
+  /// Two deliberate differences from the fused answer:
+  ///
+  ///   * The cross-source vetoes are off (`applyVeto: false`). A panel that
+  ///     blanks because a *different* sensor is working hides the very
+  ///     disagreement it was built to show. The honest sigma is still there, so
+  ///     a reading the fused path rightly ignored is visible as an enormous
+  ///     plus-or-minus rather than as an absence.
+  ///   * `steps` comes from [stepsOnly], never from [fusion], because [fusion]
+  ///     is corrected by BLE and UWB and would be reporting them back.
+  ///
+  /// Pure, like everything reachable from [snapshot]: nothing here is
+  /// remembered between calls.
+  Map<EstimateSource, RelativeSolution> _sourceViews(GlobalRelative? globalFix) {
+    RelativeSolution one(RangeCandidate? range, BearingCandidate? bearing) =>
+        RelativeSolution.select([?range], [?bearing]);
+
+    return {
+      EstimateSource.uwb: one(
+        _uwbRange(globalFix, applyVeto: false),
+        _uwbBearing(globalFix, applyVeto: false),
+      ),
+      EstimateSource.satellites: one(
+        _satelliteRange(globalFix, applyVeto: false),
+        _satelliteBearing(globalFix),
+      ),
+      // No bearing argument, and there is no overload that takes one.
+      EstimateSource.radio: one(_radioRange(), null),
+      EstimateSource.steps: one(
+        _stepsRange(stepsOnly),
+        _stepsBearing(stepsOnly),
+      ),
+    };
+  }
+
+  /// The last UWB report, if it is recent enough to describe the present.
+  UwbEvent? _freshUwb() {
+    final t = _lastUwbFix;
+    final e = _lastUwb;
+    if (t == null || e == null) return null;
+    if (_now - t > config.uwbFixValidity.inMicroseconds) return null;
+    return e;
+  }
+
+  /// The last signal-strength range, if the window it came from is not stale.
+  BleRange? _freshBleRange() {
+    if (!config.bleRangingEnabled) return null;
+    final r = _lastBleRange;
+    if (r == null) return null;
+    if (_now - r.t > config.fusion.bleRange.windowSpan.inMicroseconds) {
+      return null;
+    }
+    return r;
+  }
+
   // --- Tier -----------------------------------------------------------------
 
-  RangingTier _computeTier({required bool hasGlobal}) {
-    final uwbAge = _lastUwbFix == null ? null : _now - _lastUwbFix!;
-    if (uwbAge != null && uwbAge <= config.uwbFixValidity.inMicroseconds) {
-      return RangingTier.ranged;
-    }
+  /// The tier names where the **direction** came from.
+  ///
+  /// The arrow is what a user acts on, so that is what the one-word summary at
+  /// the top of the screen should describe. A consequence worth stating: a pair
+  /// whose distance is coming from UWB in a pocket while their direction comes
+  /// from steps reads `linked`, not `ranged` — which is honest about the arrow
+  /// and deliberately says nothing about the distance. The per-quantity
+  /// breakdown lives in the detail sheet, where there is room to be exact.
+  ///
+  /// Computed from the same [RelativeSolution] the displayed vector comes from,
+  /// so the tier and the answer can no longer disagree. They used to be two
+  /// separate expressions over the same value, which is a bug waiting to happen
+  /// rather than a bug that had happened.
+  RangingTier _tierFor(RelativeSolution solution) =>
+      switch (solution.bearingSource) {
+        EstimateSource.uwb => RangingTier.ranged,
+        EstimateSource.satellites => RangingTier.global,
+        _ => _linkTier(),
+      };
 
-    // Below UWB and above everything else. A global fix is worth less than
-    // centimetre ranging and worth more than any amount of dead reckoning,
-    // because unlike dead reckoning its error does not grow — see
-    // [RangingTier.global].
-    if (hasGlobal) return RangingTier.global;
-
+  /// How good contact with the peer is, independent of any estimate.
+  RangingTier _linkTier() {
     final peerAge = _peerLastSeen == null ? null : _now - _peerLastSeen!;
     if (peerAge == null) return RangingTier.lost;
 
@@ -752,18 +1131,42 @@ class Engine {
 
   /// Builds an immutable snapshot for the UI and the logger.
   ///
-  /// This is where the two solutions meet. When [global] has an answer it is
-  /// the one reported, because it is the only one whose error does not grow with
-  /// the length of the night; the dead-reckoned estimate carries on underneath
-  /// untouched, ready for the moment the pair walk back indoors, and is still
-  /// reported in full through [EngineState.fusionRelativePosition] so a replay
-  /// can score the two against each other.
+  /// This is where the sources meet, and the one place the choice between them
+  /// is made. Distance and direction are chosen **separately**, each from
+  /// whichever source currently states the smaller uncertainty, so a Bluetooth
+  /// distance at touching range can be reported alongside a satellite bearing
+  /// even though neither source could have produced that pair on its own. See
+  /// [RelativeSolution].
+  ///
+  /// A pure query, and it has to stay one. Nothing here may latch, smooth or
+  /// remember what it chose last time: the UI and the replay tool take snapshots
+  /// at different rates, and any state kept across calls would make two engines
+  /// fed identical events report different answers depending on how often they
+  /// were asked. Hysteresis, if it is ever wanted, belongs in the UI.
+  ///
+  /// The dead-reckoned estimate carries on underneath untouched whatever gets
+  /// selected, and is still reported in full through
+  /// [EngineState.fusionRelativePosition] so a replay can score the sources
+  /// against each other.
   EngineState snapshot() {
     final globalFix = global.solve(_now);
     return _snapshot(globalFix);
   }
 
-  EngineState _snapshot(GlobalRelative? globalFix) => EngineState(
+  EngineState _snapshot(GlobalRelative? globalFix) {
+    final solution = RelativeSolution.select(
+      _rangeCandidates(globalFix),
+      _bearingCandidates(globalFix),
+    );
+    return _stateFrom(globalFix, solution, _sourceViews(globalFix));
+  }
+
+  EngineState _stateFrom(
+    GlobalRelative? globalFix,
+    RelativeSolution solution,
+    Map<EstimateSource, RelativeSolution> sourceViews,
+  ) =>
+      EngineState(
         now: _now,
         selfCapabilities: selfCapabilities,
         sessionActive: _sessionActive,
@@ -787,14 +1190,19 @@ class Engine {
         magGate: pdr.lastMagGate,
         peer: _peer,
         peerLastSeen: _peerLastSeen,
-        // Null until something has tied the two frames together. Reporting the
-        // filter's mean before that would put the peer confidently at the origin
-        // — a specific, wrong answer dressed as an estimate.
-        relativePosition: globalFix != null
-            ? globalFix.vectorLocal
-            : (fusion.anchored ? fusion.relativePosition : null),
-        relativeSigmaM:
-            globalFix != null ? globalFix.sigmaM : fusion.positionSigmaM,
+        // Null until *both* halves have been chosen. A distance with no
+        // direction is not a point, and placing it at an arbitrary bearing
+        // would invent the one number the user acts on — the same argument that
+        // kept this null before anything anchored the filter, which also still
+        // holds. The distance survives on its own in [relativeRangeM].
+        relativePosition: solution.vector,
+        relativeSigmaM: solution.rangeSigmaM,
+        relativeRangeM: solution.rangeM,
+        relativeBearingRad: solution.bearingRad,
+        relativeBearingSigmaRad: solution.bearingSigmaRad,
+        rangeSource: solution.rangeSource,
+        bearingSource: solution.bearingSource,
+        sourceViews: sourceViews,
         // Kept alongside, never replaced. The dead-reckoned answer is what the
         // pair fall back *to* when the sky goes away, and the gap between the
         // two while both exist is the only free measurement of how far the
@@ -802,10 +1210,10 @@ class Engine {
         fusionRelativePosition: fusion.anchored ? fusion.relativePosition : null,
         fusionRelativeSigmaM: fusion.positionSigmaM,
         globalRelative: globalFix,
+        tier: _tierFor(solution),
         frameOffsetRad: fusion.frameOffsetRad,
         frameOffsetSigmaRad: fusion.frameOffsetSigmaRad,
         relativeAltitudeM: _relativeAltitudeM,
-        tier: _computeTier(hasGlobal: globalFix != null),
         linkState: _linkState,
         rssi: _rssi,
         lastRendezvous: _lastRendezvous,
@@ -819,8 +1227,14 @@ class Engine {
         walkingTogether: _walkTogetherOpen,
         aligned: isAligned,
         lastFusionUpdate: fusion.lastUpdate,
-        syncNudge: fusion.anchored &&
-            fusion.positionSigmaM > config.syncNudgeSigmaM,
+        // Read off the *selected* distance, not the filter's own. The nudge asks
+        // the pair to meet up because the answer on screen has gone vague, and
+        // once a satellite fix is supplying that answer the filter's drift is no
+        // longer what the screen is showing — telling them to walk to each other
+        // to fix a number that is not being displayed is asking for a chore with
+        // no payoff.
+        syncNudge: solution.range != null &&
+            solution.rangeSigmaM > config.syncNudgeSigmaM,
         // Cached behind the fix count, so this costs nothing on the snapshots
         // taken between fixes — which is nearly all of them.
         gpsComparison: gpsTruth.comparison,
@@ -841,6 +1255,7 @@ class Engine {
           rendezvousResets: fusion.rendezvousCount,
           walkTogetherFixes: fusion.walkTogetherCount,
           bleRangeUpdates: _bleRangeApplied,
+          satelliteVetoes: _satelliteVetoes,
           autoTogetherResets: _autoTogetherCount,
           peerDiscontinuities: _peerDiscontinuities,
         ),

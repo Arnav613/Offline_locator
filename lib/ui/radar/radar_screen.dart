@@ -14,8 +14,9 @@ import '../../session/paired_session.dart';
 import '../../uwb/channel_uwb_transport.dart';
 import '../design/design.dart';
 import 'detail_sheet.dart';
-import 'radar_painter.dart';
+import 'radar_dial.dart';
 import 'radar_readout.dart';
+import 'source_pager.dart';
 
 /// The screen the whole app exists to draw: which way, how far, and how sure.
 ///
@@ -66,7 +67,22 @@ class _RadarScreenState extends State<RadarScreen>
     transport: ChannelBleTransport(),
     uwbTransport: ChannelUwbTransport(),
     sessionKey: widget.session.key,
+    userName: widget.settings.userName,
+    onPeerName: _onPeerName,
   );
+
+  /// Stores the name the peer announced, so it survives the app being closed.
+  ///
+  /// Goes through the same [RadarScreen.onSessionUpdated] channel the learned
+  /// Bluetooth calibration uses — the pairing is the thing that outlives the
+  /// screen, and this is one more fact about the person on the other end of it.
+  ///
+  /// Guarded on a real change so a peer that reconnects and re-announces the
+  /// same name does not rewrite `session.json` on every reconnection.
+  void _onPeerName(String name) {
+    if (!mounted || name == widget.session.peerName) return;
+    widget.onSessionUpdated?.call(widget.session.copyWith(peerName: name));
+  }
 
   /// Drives the sweep, the arrival flare, and the smoothing below.
   ///
@@ -77,6 +93,13 @@ class _RadarScreenState extends State<RadarScreen>
     vsync: this,
     duration: Motion.sweep,
   )..repeat();
+
+  /// Whether the per-sensor comparison pages are showing instead of the dial.
+  ///
+  /// A view, not a mode: nothing about what the engine is doing changes when
+  /// this is on, and the fused answer on the first page is the same one the
+  /// single dial would have drawn. See [SourcePager].
+  bool _compare = false;
 
   /// What is *drawn*, as opposed to what the engine currently says.
   ///
@@ -94,6 +117,9 @@ class _RadarScreenState extends State<RadarScreen>
   double _lastTick = 0;
 
   RangingTier? _lastTier;
+
+  /// When the tier first went worse than [_lastTier], or null while it has not.
+  DateTime? _degradedSince;
   bool _wasTogether = false;
 
   @override
@@ -105,10 +131,20 @@ class _RadarScreenState extends State<RadarScreen>
   }
 
   Future<void> _start() async {
-    // GPS off. Indoors it costs battery for fixes that are wall reflections,
-    // and the one thing it was needed for — the stride — was solved outside on
-    // the calibration screen and is already baked into the config above.
-    await _live.start(label: 'session', gps: false);
+    // GNSS used to be hard-off here, on the reasoning that indoors it costs
+    // battery for fixes that are wall reflections and the one thing it was
+    // needed for — the stride — was already solved on the calibration screen.
+    //
+    // That reasoning was written before the satellite fallback existed, and it
+    // outlived it: the fallback shipped, and this line kept the whole of it
+    // switched off in the only screen that draws an arrow. `GlobalLocator`,
+    // the `global` tier and the satellite bearing ran in tests and never once
+    // on a phone. The battery argument is still real, so it is now the user's
+    // to make rather than this line's.
+    await _live.start(
+      label: 'session',
+      gps: widget.settings.useSatellites,
+    );
     if (!mounted) return;
     // Tells the engine the stride is measured rather than assumed, which is
     // what stops the confidence cone opening at the uncalibrated rate.
@@ -188,15 +224,47 @@ class _RadarScreenState extends State<RadarScreen>
     }
     _wasTogether = readout.together;
 
-    final tier = state.tier;
-    if (_lastTier != null && tier != _lastTier) {
-      // Only on the way down. Improving is good news and does not need
-      // interrupting; losing the link while you are walking somewhere on its
-      // advice does.
-      if (tier.index > _lastTier!.index) HapticFeedback.mediumImpact();
+    _maybeBuzzOnDegrade(state.tier);
+  }
+
+  /// Buzzes when the tier degrades and *stays* degraded.
+  ///
+  /// The dwell is new and the tier is why. It now names where the arrow's
+  /// direction comes from, and a satellite bearing sits right at the edge of
+  /// solvability whenever the pair are barely moving — the frame rotation is
+  /// fitted from walking, so it drops and returns as they pause and go. Buzzing
+  /// on the raw transition turned that into a stutter in the user's pocket.
+  ///
+  /// Held here rather than in the engine deliberately: this is time-based state,
+  /// and `Engine.snapshot()` is a pure query called at whatever rate its caller
+  /// likes. Anything remembered across snapshots there would make two engines
+  /// fed identical events disagree because one was sampled more often.
+  void _maybeBuzzOnDegrade(RangingTier tier) {
+    if (tier == _lastTier) {
+      _degradedSince = null;
+      return;
     }
+
+    // Only on the way down. Improving is good news and does not need
+    // interrupting; losing the link while you are walking somewhere on its
+    // advice does.
+    if (_lastTier != null && tier.index > _lastTier!.index) {
+      final since = _degradedSince;
+      final now = DateTime.now();
+      if (since == null) {
+        _degradedSince = now;
+        return;
+      }
+      if (now.difference(since) < _degradeDwell) return;
+      HapticFeedback.mediumImpact();
+    }
+
+    _degradedSince = null;
     _lastTier = tier;
   }
+
+  /// How long a worse tier must hold before it is worth interrupting someone.
+  static const Duration _degradeDwell = Duration(seconds: 2);
 
   /// Folds a confirmed meetup's signal strength into the pair's calibration.
   ///
@@ -243,6 +311,14 @@ class _RadarScreenState extends State<RadarScreen>
   }
 
   @override
+  void didUpdateWidget(RadarScreen old) {
+    super.didUpdateWidget(old);
+    // A name edited in Settings while the radar is up should reach the peer
+    // without waiting for a reconnection. The setter is a no-op when unchanged.
+    _live.userName = widget.settings.userName;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final state = _live.state;
     final name = widget.session.peerName;
@@ -267,6 +343,8 @@ class _RadarScreenState extends State<RadarScreen>
               switch (value) {
                 case 'details':
                   _openDetails();
+                case 'compare':
+                  setState(() => _compare = !_compare);
                 case 'end':
                   _confirmEnd(context);
               }
@@ -274,6 +352,12 @@ class _RadarScreenState extends State<RadarScreen>
             itemBuilder: (context) => [
               const PopupMenuItem(
                   value: 'details', child: Text('Why this estimate?')),
+              PopupMenuItem(
+                value: 'compare',
+                child: Text(_compare
+                    ? 'Back to the single dial'
+                    : 'Compare sensors'),
+              ),
               const PopupMenuItem(value: 'end', child: Text('End session')),
             ],
           ),
@@ -288,12 +372,23 @@ class _RadarScreenState extends State<RadarScreen>
                   ? const Center(child: CircularProgressIndicator())
                   : AnimatedBuilder(
                       animation: _clock,
-                      builder: (context, _) => _Dial(
-                        readout: _readout(state),
-                        settings: widget.settings,
-                        sweep: _clock.value,
-                        onTap: _openDetails,
-                      ),
+                      builder: (context, _) => _compare
+                          ? SourcePager(
+                              state: state,
+                              // The smoothed readout, so the first page is the
+                              // ordinary screen rather than a raw twin of it.
+                              fusedReadout: _readout(state),
+                              settings: widget.settings,
+                              peerName: name,
+                              sweep: _clock.value,
+                              onDetails: _openDetails,
+                            )
+                          : RadarDial(
+                              readout: _readout(state),
+                              settings: widget.settings,
+                              sweep: _clock.value,
+                              onTap: _openDetails,
+                            ),
                     ),
             ),
             _Footer(
@@ -374,7 +469,12 @@ class _RadarScreenState extends State<RadarScreen>
     // north, which both phones can see for themselves — so asking two people
     // under a sky to line their phones up would be asking them to establish
     // something already established.
-    if (state != null && !state.aligned && !state.globalActive) {
+    // Suppressed only when satellites are supplying the *direction*: that is the
+    // one case where the pair genuinely do not need to line their phones up,
+    // because the arrow is not being drawn against their own frames at all. A
+    // fix that only supplies the distance leaves the direction exactly as
+    // dependent on alignment as it was.
+    if (state != null && !state.aligned && !state.bearingFromSatellites) {
       banners.add(_Banner(
         icon: Icons.explore,
         text: 'Hold both phones side by side, pointing the same way, then tap. '
@@ -452,135 +552,6 @@ class _RadarScreenState extends State<RadarScreen>
     if (confirmed != true) return;
     await _live.stop();
     widget.onEnd();
-  }
-}
-
-/// The dial, the distance, and the one line of honest text underneath.
-class _Dial extends StatelessWidget {
-  final RadarReadout readout;
-  final AppSettings settings;
-  final double sweep;
-  final VoidCallback onTap;
-
-  const _Dial({
-    required this.readout,
-    required this.settings,
-    required this.sweep,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = context.appColors;
-
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Expanded(
-          child: Padding(
-            padding: const EdgeInsets.all(Spacing.lg),
-            child: AspectRatio(
-              aspectRatio: 1,
-              child: GestureDetector(
-                onTap: onTap,
-                child: CustomPaint(
-                  painter: RadarPainter(
-                    readout: readout,
-                    accent: theme.colorScheme.primary,
-                    dim: context.mutedColor,
-                    peer: colors.seriesPeer,
-                    sweep: sweep,
-                    // Twice the sweep rate: the arrival flare is the one moment
-                    // the screen is allowed to be emphatic.
-                    arrival: (sweep * 2) % 1.0,
-                    labelStyle: AppTextStyles.numericSmall,
-                    formatDistance: (m) =>
-                        formatDistance(m, imperial: settings.useImperial),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-        _Distance(readout: readout, settings: settings),
-        const SizedBox(height: Spacing.xs),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: Spacing.xl),
-          child: Text(
-            readout.caption,
-            textAlign: TextAlign.center,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: context.mutedColor,
-            ),
-          ),
-        ),
-        const SizedBox(height: Spacing.xs),
-        // The way into the detail sheet, stated rather than left as a hidden
-        // gesture on the dial. A pull-up panel nobody knows is there is a panel
-        // that does not exist.
-        TextButton.icon(
-          onPressed: onTap,
-          icon: const Icon(Icons.expand_less, size: 18),
-          label: const Text('Why this estimate?'),
-        ),
-      ],
-    );
-  }
-}
-
-class _Distance extends StatelessWidget {
-  final RadarReadout readout;
-  final AppSettings settings;
-
-  const _Distance({required this.readout, required this.settings});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final d = readout.distanceM;
-    final colour = readout.stale
-        ? context.mutedColor
-        : theme.colorScheme.onSurface;
-
-    if (d == null) {
-      return Text(
-        '—',
-        style: AppTextStyles.heroNumeric.copyWith(color: context.mutedColor),
-      );
-    }
-    if (readout.together) {
-      // Not "0 m". The number is correct and reads as a failure — the one
-      // moment the app has actually succeeded is the worst moment to show
-      // someone a zero.
-      return Text(
-        'Together',
-        style: theme.textTheme.displayMedium?.copyWith(
-          color: theme.colorScheme.primary,
-        ),
-      );
-    }
-
-    // No decimals in metric. The honest resolution here is metres at best, and
-    // a tenth of a metre on a number carrying ten metres of uncertainty is the
-    // app inviting trust it has not earned. splitDistance holds that rule.
-    final parts = splitDistance(d, imperial: settings.useImperial);
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      crossAxisAlignment: CrossAxisAlignment.baseline,
-      textBaseline: TextBaseline.alphabetic,
-      children: [
-        Text(
-          parts.value,
-          style: AppTextStyles.heroNumeric.copyWith(color: colour),
-        ),
-        const SizedBox(width: Spacing.xs),
-        Text(
-          parts.unit,
-          style: AppTextStyles.heroUnit.copyWith(color: context.mutedColor),
-        ),
-      ],
-    );
   }
 }
 

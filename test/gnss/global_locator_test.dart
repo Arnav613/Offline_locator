@@ -70,6 +70,83 @@ Micros _walk(
   return t - _sec(1);
 }
 
+/// Deterministic scatter, so a test that pins a residual pins the same one on
+/// every machine. `Random` without a seed would make these flaky and `Random`
+/// with one would still be an opaque sequence; this is neither.
+/// Stepped by the golden angle so the sequence does not close on itself over
+/// the sample counts these tests use.
+double _wobble(int i, double amplitude) => amplitude * math.sin(i * 2.399963);
+
+/// The same walk as [_walk], but with the *fixes* scattered about the truth
+/// while the dead-reckoned estimate stays on it.
+///
+/// That asymmetry is the whole point: it is the shape of a receiver that is
+/// wrong and a step counter that is right, which is precisely the regime
+/// [GlobalLocator.selfResidualM] exists to detect and the claimed accuracy
+/// cannot.
+Micros _noisyWalk(
+  GlobalLocator locator, {
+  required double scatterM,
+  double claimedAccuracyM = 4.0,
+  int fixes = 31,
+  double legM = 60,
+  Micros start = 0,
+}) {
+  var t = start;
+  final half = (fixes - 1) ~/ 2;
+  for (var i = 0; i < fixes; i++) {
+    final along = i <= half ? i : fixes - 1 - i;
+    final f = along / half;
+    final truth = Vec2(legM * f, legM * f * 0.6);
+    final seen = Vec2(
+      truth.x + _wobble(i, scatterM),
+      truth.y + _wobble(i + 7, scatterM),
+    );
+    locator.addSelf(
+      _fixAt(seen, t: t, accuracyM: claimedAccuracyM),
+      estimate: truth,
+    );
+    t += _sec(1);
+  }
+  return t - _sec(1);
+}
+
+/// Feeds [count] peer fixes travelling at [velocity] metres per second from
+/// [from], scattered by [scatterM], and returns the time of the last one.
+///
+/// [stepSeconds] is deliberately below a second. Twelve fixes are needed before
+/// the peer's wander can be measured at all
+/// ([GnssConfig.minResidualPoints]), and at one-second spacing that whole
+/// stream outlives the ten-second [GnssConfig.fixValidity] window our *own*
+/// last fix sits in — so the pair would never be solvable at the moment the
+/// measurement finally became available.
+Micros _peerTrack(
+  GlobalLocator locator, {
+  required Micros start,
+  Vec2 from = const Vec2(0, 0),
+  Vec2 velocity = const Vec2(0, 0),
+  double scatterM = 0,
+  double accuracyM = 5.0,
+  int count = 12,
+  double stepSeconds = 0.5,
+}) {
+  var t = start;
+  for (var i = 0; i < count; i++) {
+    final elapsed = i * stepSeconds;
+    final base = Vec2(
+      from.x + velocity.x * elapsed,
+      from.y + velocity.y * elapsed,
+    );
+    final seen = Vec2(
+      base.x + _wobble(i, scatterM),
+      base.y + _wobble(i + 3, scatterM),
+    );
+    locator.addPeer(_peerFixAt(seen, t: t, accuracyM: accuracyM));
+    t += _sec(stepSeconds);
+  }
+  return t - _sec(stepSeconds);
+}
+
 void main() {
   group('GlobalLocator', () {
     test('has nothing to say before both phones have reported', () {
@@ -108,17 +185,22 @@ void main() {
       expect(fix.frameRotationRad, closeTo(rotation, 0.15));
 
       final expected = const Vec2(30, 40).rotated(-rotation);
-      expect(fix.vectorLocal.x, closeTo(expected.x, 3.0));
-      expect(fix.vectorLocal.y, closeTo(expected.y, 3.0));
+      expect(fix.vectorLocal!.x, closeTo(expected.x, 3.0));
+      expect(fix.vectorLocal!.y, closeTo(expected.y, 3.0));
       // Rotating changes the direction and never the separation.
-      expect(fix.vectorLocal.norm, closeTo(fix.vectorEnu.norm, 1e-9));
+      expect(fix.vectorLocal!.norm, closeTo(fix.vectorEnu.norm, 1e-9));
     });
 
-    test('refuses to answer until the local frame rotation is known', () {
-      // A phone that has not moved gives a fit no shape to work from. The
-      // separation would still be perfectly good — and an arrow drawn against an
-      // unknown frame rotation points somewhere arbitrary, which is worse than
-      // no arrow.
+    test('states the separation even when the frame rotation is unknown', () {
+      // A phone that has not moved gives the fit no shape to work from, and the
+      // rotation is what turns a true-north vector into a drawable one. It is
+      // *not* what makes the two phones a certain distance apart.
+      //
+      // This used to refuse outright, and refusing threw away the half of the
+      // answer that was never in doubt — at the exact moment it was most likely
+      // to be wanted, since standing still is when people look at the screen.
+      // The direction is still withheld: an arrow drawn against an unknown
+      // rotation points somewhere arbitrary, which is worse than no arrow.
       final locator = GlobalLocator();
       var t = 0;
       for (var i = 0; i < 40; i++) {
@@ -128,7 +210,20 @@ void main() {
       locator.addPeer(_peerFixAt(const Vec2(30, 40), t: t));
 
       expect(locator.frameRotationRad, isNull);
-      expect(locator.solve(t), isNull);
+
+      final fix = locator.solve(t);
+      expect(fix, isNotNull);
+      expect(fix!.distanceM, closeTo(50, 1e-6));
+      expect(fix.hasBearing, isFalse);
+      expect(fix.vectorLocal, isNull,
+          reason: 'no rotation means no drawable direction');
+      expect(fix.frameRotationRad, isNull);
+      // The separation sigma is the two receivers' accuracies in quadrature and
+      // nothing else — it never contained a rotation cost, so it is exactly what
+      // it would have been with the rotation solved.
+      expect(fix.separationSigmaM, closeTo(math.sqrt(5 * 5 + 5 * 5), 1e-6));
+      expect(fix.sigmaM, closeTo(fix.separationSigmaM, 1e-9),
+          reason: 'with no rotation there is no rotation cost to add');
     });
 
     test('keeps a known rotation when a later window has no walk in it', () {
@@ -202,11 +297,15 @@ void main() {
         fix.sigmaM,
         closeTo(
           math.sqrt(positionPart * positionPart +
-              math.pow(100 * fix.frameRotationSigmaRad, 2)),
+              math.pow(100 * fix.frameRotationSigmaRad!, 2)),
           1e-6,
         ),
       );
       expect(fix.worstAccuracyM, 8);
+      // And the separation figure carries none of it. A frame error swings where
+      // the peer is drawn; it does not move them further away.
+      expect(fix.separationSigmaM, closeTo(positionPart, 1e-9));
+      expect(fix.separationSigmaM, lessThan(fix.sigmaM));
     });
 
     test('never claims the frame is known better than a few degrees', () {
@@ -234,6 +333,141 @@ void main() {
 
       final t = _walk(locator, frameRotationRad: 0, start: _sec(1));
       expect(locator.solve(t), isNull);
+    });
+  });
+
+  group('measured accuracy', () {
+    test('a clean receiver is measured as clean', () {
+      final locator = GlobalLocator();
+      _walk(locator, frameRotationRad: 0);
+      expect(locator.selfResidualM, isNotNull);
+      expect(locator.selfResidualM, lessThan(1.0),
+          reason: 'the walk and the fixes are the same track by construction');
+    });
+
+    test('nothing is claimed about either receiver before it has been watched',
+        () {
+      final locator = GlobalLocator();
+      expect(locator.selfResidualM, isNull);
+      expect(locator.peerResidualM, isNull);
+
+      // One peer fix is a position, not a sample of a distribution.
+      _peerTrack(locator, start: 0, count: 3);
+      expect(locator.peerResidualM, isNull,
+          reason: 'a handful of fixes cannot establish how much one wanders');
+    });
+
+    test('a receiver claiming better than it behaves is taken at its behaviour',
+        () {
+      // The CoreLocation case that started this: a fix stream wandering about
+      // fifteen metres while reporting four. Believing the claim is what let two
+      // phones on a table report thirty metres apart with a confident sigma.
+      final locator = GlobalLocator();
+      final t = _noisyWalk(locator, scatterM: 15, claimedAccuracyM: 4);
+
+      expect(locator.selfResidualM, greaterThan(6),
+          reason: 'the scatter is visible against our own track');
+
+      final last = _peerTrack(locator, start: t + _sec(1), from: const Vec2(0, 30));
+      final fix = locator.solve(last)!;
+
+      expect(fix.separationSigmaM, greaterThan(math.sqrt(4 * 4 + 5 * 5)),
+          reason: 'the claimed pair of accuracies would have understated this');
+      expect(fix.worstAccuracyM, greaterThan(4),
+          reason: 'the headline follows the measurement, not the claim');
+    });
+
+    test('a measurement is never allowed to flatter a receiver', () {
+      // A tight fix cloud can still be biased, and the bias is invisible from
+      // this phone. So the measurement may raise the effective accuracy and must
+      // never lower it below what the receiver itself admitted to.
+      final locator = GlobalLocator();
+      // Long enough that the frame fit actually runs: TrackFit demands an RMS
+      // spread of `2 * claimed accuracy`, so a high claim needs a real walk
+      // behind it before there is any measurement to compare the claim to.
+      final t = _walk(locator,
+          frameRotationRad: 0, accuracyM: 12, legM: 120);
+      locator.addPeer(_peerFixAt(const Vec2(0, 40), t: t, accuracyM: 12));
+
+      final fix = locator.solve(t)!;
+      expect(fix.separationSigmaM, closeTo(math.sqrt(12 * 12 + 12 * 12), 1e-9),
+          reason: 'a residual near zero leaves the claimed figures standing');
+    });
+
+    test('a walking peer is not mistaken for a noisy one', () {
+      // The trap in measuring the peer: they have no dead-reckoned track here,
+      // only positions, and positions move because people walk. Raw dispersion
+      // about a centroid would read a brisk straight line as a hopeless
+      // receiver and refuse the source exactly when it is working.
+      final still = GlobalLocator();
+      _walk(still, frameRotationRad: 0);
+      _peerTrack(still, start: _sec(31), scatterM: 0);
+
+      final walking = GlobalLocator();
+      _walk(walking, frameRotationRad: 0);
+      _peerTrack(walking,
+          start: _sec(31), velocity: const Vec2(1.4, 0.4), scatterM: 0);
+
+      expect(walking.peerResidualM, closeTo(still.peerResidualM!, 0.01),
+          reason: 'steady motion is removed by the fit, not counted as noise');
+      expect(walking.peerResidualM, lessThan(0.5));
+    });
+
+    test("a peer's scatter is measured even while they are moving", () {
+      final locator = GlobalLocator();
+      _walk(locator, frameRotationRad: 0);
+      _peerTrack(locator,
+          start: _sec(31), velocity: const Vec2(1.4, 0.4), scatterM: 9);
+
+      expect(locator.peerResidualM, greaterThan(3),
+          reason: 'the wobble survives the detrending that removes the walk');
+    });
+  });
+
+  group('common-mode credit', () {
+    test('two quiet receivers are allowed to share their error', () {
+      final locator = GlobalLocator();
+      final t = _walk(locator,
+          frameRotationRad: 0, accuracyM: 10, legM: 120);
+      final last = _peerTrack(locator,
+          start: t + _sec(1), from: const Vec2(0, 40), accuracyM: 10);
+
+      final fix = locator.solve(last)!;
+      final independent = math.sqrt(10 * 10 + 10 * 10);
+      expect(fix.separationSigmaM, lessThan(independent),
+          reason: 'under a shared sky the difference beats either position');
+    });
+
+    test('the credit is withheld until both ends have been watched', () {
+      // Our end measured and quiet, the peer's never sampled. Unmeasured is not
+      // the same as good, and assuming it is would shrink the sigma on the
+      // strength of a receiver nobody has looked at.
+      final locator = GlobalLocator();
+      final t = _walk(locator,
+          frameRotationRad: 0, accuracyM: 10, legM: 120);
+      locator.addPeer(_peerFixAt(const Vec2(0, 40), t: t, accuracyM: 10));
+
+      final fix = locator.solve(t)!;
+      expect(fix.separationSigmaM, closeTo(math.sqrt(10 * 10 + 10 * 10), 1e-9),
+          reason: 'one measured end earns nothing');
+    });
+
+    test('a wandering receiver forfeits the credit for both of them', () {
+      // The indoor case. Multipath is a property of the wall each phone is
+      // standing next to, so it does not cancel — and treating it as though it
+      // did would shrink the stated uncertainty precisely where it is least
+      // deserved.
+      final locator = GlobalLocator();
+      final t = _noisyWalk(locator,
+          scatterM: 15, claimedAccuracyM: 10, legM: 140);
+      final last = _peerTrack(locator,
+          start: t + _sec(1), from: const Vec2(0, 40), accuracyM: 10);
+
+      final self = locator.selfResidualM!;
+      final fix = locator.solve(last)!;
+      expect(fix.separationSigmaM,
+          closeTo(math.sqrt(self * self + 10 * 10), 1e-6),
+          reason: 'plain quadrature, with no cancellation assumed');
     });
   });
 }

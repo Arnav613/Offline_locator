@@ -279,6 +279,107 @@ void main() {
     });
   });
 
+  group('UWB one-way gate', () {
+    // UWB used to be treated as ground truth and had no gate at all. It fails
+    // exactly the way BLE does — an obstructed path can only ever be *longer*
+    // than the direct one, because the receiver ends up timing a reflection —
+    // so it is now gated the same way, and for the same reason.
+
+    test('a reading that pulls the pair together is always believed', () {
+      final f = RelativeEkf();
+      f.updateRendezvous(0);
+      f.predictPeer(_leg(0, 30), sigmaM: 0.5);
+
+      // Far inside the pair's belief, and accepted anyway: nothing in the
+      // physics manufactures a *short* time of flight.
+      expect(f.updateUwbRange(_sec(10), 4.0), isTrue);
+      expect(f.relativePosition.norm, lessThan(30));
+    });
+
+    test('a reading that pushes them apart must clear the gate', () {
+      final f = RelativeEkf();
+      f.updateRendezvous(0);
+      f.predictPeer(_leg(0, 30), sigmaM: 0.2);
+
+      // The pocket case: a body absorbs the direct path and the radio times a
+      // bounce instead, so the number comes back metres long. With no gate this
+      // arrived carrying a 30 cm sigma and simply moved the estimate.
+      expect(f.updateUwbRange(_sec(10), 45.0), isFalse);
+      expect(f.relativePosition.norm, closeTo(30, 0.01),
+          reason: 'refused means nothing moved');
+    });
+
+    test('a small outward correction still gets through', () {
+      // The gate must not pin a pair who are genuinely walking apart. The slack
+      // is what separates "they moved" from "the path was blocked".
+      final f = RelativeEkf();
+      f.updateRendezvous(0);
+      f.predictPeer(_leg(0, 30), sigmaM: 0.2);
+      expect(f.updateUwbRange(_sec(10), 30.5), isTrue);
+    });
+
+    test('nothing is gated before the filter has been anchored', () {
+      // The prior is a thousand metres of "could be anywhere". No reading should
+      // have to argue with that, so the gate stays out of the way until
+      // something has tied the frames together.
+      //
+      // Note what has to happen first: a range update needs a direction to
+      // project onto, and at the origin there is none, so the pair must have
+      // moved before this path is reachable at all. Walking without ever
+      // meeting is exactly that state — a position, and nothing anchoring it.
+      final f = RelativeEkf();
+      f.predictPeer(_leg(0, 30), sigmaM: 3.0);
+      expect(f.anchored, isFalse);
+
+      // Wildly outward, and accepted: with a prior this wide there is nothing
+      // for it to contradict.
+      expect(f.updateUwbRange(_sec(1), 300.0), isTrue);
+      expect(f.anchored, isTrue);
+    });
+  });
+
+  group('per-quantity uncertainty', () {
+    test('distance and direction are reported separately', () {
+      // The two are chosen independently downstream, so each has to state its
+      // own uncertainty. A single positional sigma cannot serve both: it is a
+      // length, and a bearing comparison needs an angle.
+      final f = RelativeEkf();
+      f.updateRendezvous(0);
+      f.predictPeer(_leg(0, 40), sigmaM: 2.0);
+
+      expect(f.rangeSigmaM, isPositive);
+      expect(f.rangeSigmaM.isFinite, isTrue);
+      expect(f.bearingSigmaRad, isPositive);
+      expect(f.bearingSigmaRad.isFinite, isTrue);
+    });
+
+    test('walking a long way straight out grows the two differently', () {
+      // The reason the split matters. Walking in a straight line piles error
+      // along the track much faster than across it, so the worst-axis figure
+      // that sizes the cone overstates what is known about the *distance*.
+      final f = RelativeEkf();
+      f.updateRendezvous(0);
+      for (var i = 0; i < 20; i++) {
+        f.predictPeer(_leg(0, 5), sigmaM: 1.0);
+      }
+      expect(f.rangeSigmaM, lessThan(f.positionSigmaM));
+    });
+
+    test('the direction is unknown at zero separation and the distance is not',
+        () {
+      // Standing together the bearing genuinely has no answer — atan2(0, 0) is
+      // not a direction. The distance, though, is the best-determined number
+      // the filter ever produces, and refusing to state it would blank the
+      // display at the one moment it is certainly right.
+      final f = RelativeEkf();
+      f.updateRendezvous(0);
+
+      expect(f.bearingSigmaRad, double.infinity);
+      expect(f.rangeSigmaM.isFinite, isTrue);
+      expect(f.rangeSigmaM, lessThan(1.0));
+    });
+  });
+
   group('UWB', () {
     test('a range pulls the separation toward the measurement', () {
       final f = RelativeEkf();

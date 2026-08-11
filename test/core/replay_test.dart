@@ -155,7 +155,39 @@ void main() {
       expect(a.stepCount, b.stepCount);
       expect(a.selfPosition, b.selfPosition);
       expect(a.tier, b.tier);
+      expect(a.rangeSource, b.rangeSource);
+      expect(a.bearingSource, b.bearingSource);
       expect(a.stats.toJson(), b.stats.toJson());
+    });
+
+    test('asking twice gives the same answer twice', () {
+      // Snapshotting is a pure query and has to stay one. The live UI samples it
+      // on a frame timer and the replay tool samples it once at the end, so
+      // anything the selection remembered between calls — a latch, a smoothing
+      // window, a "what did I choose last time" — would make two engines fed
+      // byte-identical events disagree purely because one was asked more often.
+      //
+      // That failure would not show up in the comparison above, which snapshots
+      // each engine exactly once. Hence this, which is the test that would
+      // catch hysteresis being added to the core rather than to the UI.
+      final log = LogPlayer.parse(SyntheticWalk.generate(
+              SyntheticConfig.closedLoop(danceDuration: Duration.zero))
+          .lines);
+      final engine = Engine(selfCapabilities: log.header.capabilities);
+      engine.handleAll(log.events);
+
+      final once = engine.snapshot();
+      final twice = engine.snapshot();
+      final thrice = engine.snapshot();
+
+      for (final s in [twice, thrice]) {
+        expect(s.tier, once.tier);
+        expect(s.rangeSource, once.rangeSource);
+        expect(s.bearingSource, once.bearingSource);
+        expect(s.relativeRangeM, once.relativeRangeM);
+        expect(s.relativeBearingRad, once.relativeBearingRad);
+        expect(s.relativeSigmaM, once.relativeSigmaM);
+      }
     });
 
     test('a log serialised, parsed and re-serialised is byte-identical', () {

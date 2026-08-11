@@ -7,6 +7,7 @@ import '../ble/ble_transport.dart';
 import '../ble/control_frame.dart';
 import '../ble/ephemeral_id.dart';
 import '../ble/gnss_frame.dart';
+import '../ble/peer_name_frame.dart';
 import '../ble/link_manager.dart';
 import '../ble/packet_codec.dart';
 import '../core/engine.dart';
@@ -108,7 +109,31 @@ class LiveSession extends ChangeNotifier {
     this.uwbConfig = const UwbConfig(),
     this.dutyCycle = const DutyCyclePolicy(),
     this.useForegroundService = true,
-  }) : config = config ?? const EngineConfig();
+    String userName = '',
+    this.onPeerName,
+  })  : config = config ?? const EngineConfig(),
+        _userName = userName;
+
+  /// What this phone's owner is called, announced to the peer once the link is
+  /// up. See [ControlFrameType.peerName].
+  String get userName => _userName;
+  String _userName;
+
+  /// Changes the announced name and arranges for the peer to be told.
+  ///
+  /// Clearing the sent-marker rather than sending here on purpose: this can be
+  /// called while the radio is down, mid-reconnect, or before a session has
+  /// started, and every one of those wants the same behaviour — say it at the
+  /// next opportunity, not now.
+  set userName(String value) {
+    final trimmed = value.trim();
+    if (trimmed == _userName) return;
+    _userName = trimmed;
+    _nameAnnounced = null;
+  }
+
+  /// Called when the peer says what to call them. Fires only on a change.
+  final ValueChanged<String>? onPeerName;
 
   LiveStatus _status = LiveStatus.idle;
   String? _error;
@@ -420,6 +445,10 @@ class LiveSession extends ChangeNotifier {
       _onPeerGnssFrame(message.payload);
       return;
     }
+    if (message.type == ControlFrameType.peerName) {
+      _onPeerNameFrame(message.payload);
+      return;
+    }
     if (message.type == ControlFrameType.align) {
       final engine = _engine;
       if (engine == null || !_sessionStartInjected) return;
@@ -458,6 +487,73 @@ class LiveSession extends ChangeNotifier {
   /// is a global tier that never engages.
   int get peerGnssFramesRejected => _peerGnssFramesRejected;
   int _peerGnssFramesRejected = 0;
+
+  /// The name most recently *sent*, or null when the peer has not been told
+  /// what this phone's owner is called since the link last came up.
+  ///
+  /// Holds the name rather than a bare flag so that a name edited mid-session
+  /// re-announces itself without any separate change tracking: the comparison
+  /// that decides whether to send is the same one either way.
+  String? _nameAnnounced;
+
+  /// The name last received, so the callback fires on changes rather than on
+  /// every re-announcement by a peer that reconnected.
+  String? _peerNameHeard;
+
+  /// Tells the peer what to call us, once per name per connection.
+  ///
+  /// Unlike the GNSS broadcast this is not rate-limited, because it cannot
+  /// repeat: it sends only when the name differs from what was last sent, and
+  /// sending sets that marker. A dropped link resets it, which is deliberate —
+  /// the peer may have restarted and forgotten, and one small frame per
+  /// reconnection is cheaper than the pair looking at "your friend" all night.
+  void _maybeAnnounceName() {
+    final link = _link;
+    if (link == null) return;
+    if (link.phase != BleLinkPhase.ready) {
+      // Not merely "do not send": forget having sent. The peer on the other end
+      // of the next connection may be a fresh process with no memory of us.
+      _nameAnnounced = null;
+      return;
+    }
+    if (_nameAnnounced == _userName) return;
+
+    // Marked before the await rather than after. `tick` runs twice a second and
+    // the send is not instant, so setting this on completion would let a dozen
+    // ticks queue a dozen identical frames behind the first one.
+    _nameAnnounced = _userName;
+
+    unawaited(() async {
+      try {
+        await link.sendControl(
+          ControlFrameType.peerName,
+          PeerNameFrame.encode(_userName),
+        );
+      } catch (_) {
+        // Retry on the next tick rather than never: an unnamed peer is a
+        // cosmetic failure, but a permanent one is the bug this replaces.
+        _nameAnnounced = null;
+      }
+    }());
+  }
+
+  /// Applies a name the peer sent.
+  ///
+  /// A frame that will not decode is dropped silently rather than counted. The
+  /// GNSS counterpart is counted because a rejected fix means a build mismatch
+  /// with an invisible symptom; a rejected name announces itself perfectly well
+  /// by the peer still being called "your friend".
+  void _onPeerNameFrame(Uint8List payload) {
+    final String name;
+    try {
+      name = PeerNameFrame.decode(payload);
+    } on PacketFormatException {
+      return;
+    }
+    if (name.isEmpty || name == _peerNameHeard) return;
+    _peerNameHeard = name;
+    onPeerName?.call(name);
+  }
 
   int get gnssFramesSent => _gnssFramesSent;
   int _gnssFramesSent = 0;
@@ -574,6 +670,9 @@ class LiveSession extends ChangeNotifier {
     // reason. Rate-limited inside, and a no-op whenever GNSS is off or the link
     // is not up.
     _maybeBroadcastGnss(engine.now);
+
+    // Says who we are, at most once per name per connection.
+    _maybeAnnounceName();
 
     // The handshake's heartbeat, on the same clock and for the same reason.
     if (uwb != null) unawaited(uwb.tick(engine.now));

@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'fusion/relative_ekf.dart';
+import 'fusion/source_selection.dart';
 import 'gnss/global_locator.dart';
 import 'model.dart';
 import 'pdr/heading_tracker.dart';
@@ -114,17 +115,63 @@ class EngineState {
   // --- Relative estimate ----------------------------------------------------
 
   /// The answer the whole app exists to produce: where the peer is, in our
-  /// frame, in metres. Null until something has anything to say.
+  /// frame, in metres.
   ///
-  /// Comes from [globalRelative] whenever that exists and from the relative
-  /// filter otherwise — see [Engine.snapshot]. Every consumer wants whichever is
-  /// better and none of them should have to ask which, so the choice is made
-  /// once, here, and [tier] names the winner.
+  /// Composed from [relativeRangeM] and [relativeBearingRad], which are selected
+  /// independently — see [Engine.snapshot] — so this is generally not any single
+  /// source's own vector. A Bluetooth distance at a satellite bearing is a real
+  /// composite that neither source could have produced alone.
+  ///
+  /// Null whenever either half is missing. That now includes a case it did not
+  /// used to: a distance is known and a direction is not, which is the ordinary
+  /// state of a GNSS pair standing still. Consumers that want the distance
+  /// should read [relativeRangeM], which survives on its own.
   final Vec2? relativePosition;
 
-  /// One-sigma uncertainty on [relativePosition], metres. Drives the size of the
-  /// uncertainty cone the UI draws.
+  /// One-sigma uncertainty on the *distance*, metres.
   final double relativeSigmaM;
+
+  /// How far away the peer is, metres, from whichever source measures distance
+  /// best right now. Null when nothing can say.
+  ///
+  /// Kept separately from [relativePosition] because it outlives it: "40 m away,
+  /// direction unknown" is a real and useful answer, and folding distance into a
+  /// vector threw it away whenever the direction was missing.
+  final double? relativeRangeM;
+
+  /// Which way the peer is, radians clockwise from our local frame's north, from
+  /// whichever source measures direction best. Null when none can.
+  final double? relativeBearingRad;
+
+  /// One-sigma on [relativeBearingRad], radians. Pi when unknown.
+  ///
+  /// Measured directly rather than inferred from the distance sigma, which is
+  /// what makes the uncertainty cone honest once the two quantities can come
+  /// from different sources: a precise satellite distance says nothing about how
+  /// well a drifted step-counted *direction* is determined.
+  final double relativeBearingSigmaRad;
+
+  /// Where each half of the answer came from. Null when that half is unknown.
+  final EstimateSource? rangeSource;
+  final EstimateSource? bearingSource;
+
+  /// What every source says on its own, whether or not it won anything.
+  ///
+  /// One entry per [EstimateSource], always — a source with nothing to say maps
+  /// to [RelativeSolution.none] rather than being absent, so a comparison view
+  /// can render an honestly blank panel for a radio this phone does not have.
+  ///
+  /// These are *not* the candidates the selection ran over. Two differences,
+  /// both deliberate, both documented at `Engine._sourceViews`: the cross-source
+  /// vetoes are off, so no source is silenced by another one working; and
+  /// `steps` comes from a shadow filter fed only dead reckoning and the user's
+  /// own anchors, rather than from the filter on display, which is corrected by
+  /// BLE and UWB and would otherwise be reporting them back as though they were
+  /// footsteps.
+  ///
+  /// Diagnostic. Nothing that decides what the radar draws may read this — the
+  /// answer comes from [rangeSource] / [bearingSource] and the fields above.
+  final Map<EstimateSource, RelativeSolution> sourceViews;
 
   /// Estimated rotation between our local frame and the peer's, radians. Drifts
   /// apart over the night; corrected by UWB bearing fixes and by walking together.
@@ -147,8 +194,13 @@ class EngineState {
   /// or null whenever that is not available — which is most of the time indoors,
   /// and is not an error.
   ///
-  /// When this is non-null it *is* [relativePosition], and [tier] reads
-  /// [RangingTier.global].
+  /// Non-null means a GNSS answer *exists*, not that it is the one being shown.
+  /// The two stopped being the same thing once sources began competing on
+  /// stated uncertainty — a fix can be available and still lose to a filter
+  /// freshly reset by a rendezvous. Read [rangeSource] / [bearingSource] to find
+  /// out what is actually driving the display; using this for that is precisely
+  /// the mistake that had the radar claiming a UWB-driven arrow came from
+  /// satellites.
   final GlobalRelative? globalRelative;
 
   /// Peer's altitude relative to ours, metres. Null unless both phones have a
@@ -281,6 +333,12 @@ class EngineState {
     this.peerLastSeen,
     this.relativePosition,
     this.relativeSigmaM = double.infinity,
+    this.relativeRangeM,
+    this.relativeBearingRad,
+    this.relativeBearingSigmaRad = math.pi,
+    this.rangeSource,
+    this.bearingSource,
+    this.sourceViews = const {},
     this.fusionRelativePosition,
     this.fusionRelativeSigmaM = double.infinity,
     this.globalRelative,
@@ -332,24 +390,53 @@ class EngineState {
       ? null
       : Duration(microseconds: now - lastGpsFixTime!);
 
+  /// Whether the arrow on screen is being measured from satellites rather than
+  /// accumulated from footsteps. This, not [globalActive], is what any claim
+  /// about the *direction* not drifting must be keyed on.
+  bool get bearingFromSatellites =>
+      bearingSource == EstimateSource.satellites;
+
+  /// Whether the distance on screen comes from satellites.
+  bool get rangeFromSatellites => rangeSource == EstimateSource.satellites;
+
   /// Straight-line distance to the peer in metres, or null if unknown.
-  double? get distanceM => relativePosition?.norm;
+  ///
+  /// Reads the selected range rather than the length of [relativePosition], so
+  /// a distance with no direction behind it is still reported. That is what
+  /// lets the app say "40 m away" to a pair standing still under a sky, instead
+  /// of nothing at all.
+  double? get distanceM => relativeRangeM;
 
   /// Bearing to the peer, radians clockwise from our local frame's "north".
   ///
   /// Turning this into an on-screen arrow additionally needs the user's own
   /// absolute heading, which is exactly what a club corrupts — so the UI must
   /// gate the arrow on [headingConfident] rather than always drawing it.
-  double? get bearingRad => relativePosition?.bearing;
+  double? get bearingRad => relativeBearingRad;
 
   /// Half-angle of the uncertainty cone to draw, radians.
   ///
-  /// Widens as positional uncertainty grows relative to distance: being 8 m off
-  /// at 50 m is a narrow cone, the same error at 10 m is nearly meaningless.
+  /// Taken from the selected bearing's own sigma, because that is now measured
+  /// rather than inferred. The old form — the distance sigma over the distance
+  /// — was a reasonable proxy while both numbers came from one source, and
+  /// became actively misleading the moment they stopped: a satellite distance
+  /// good to 6 m sitting beside a step-counted direction that has drifted forty
+  /// degrees would draw a narrow, confident wedge pointing at a wall.
+  ///
+  /// Falls back to the old form only when nothing offered a bearing at all,
+  /// where the honest answer is the whole circle anyway.
   double get uncertaintyConeRad {
     final d = distanceM;
+    // Checked before any stated sigma, because it is a fact about the geometry
+    // rather than about how well anything was measured: at arm's length there
+    // is no direction to be right or wrong about, however tight a bearing some
+    // source is willing to claim.
+    if (d != null && d <= 0.5) return math.pi;
+
+    if (relativeBearingSigmaRad.isFinite) {
+      return math.min(math.pi, relativeBearingSigmaRad);
+    }
     if (d == null || !relativeSigmaM.isFinite) return math.pi;
-    if (d <= 0.5) return math.pi;
     return math.min(math.pi, math.atan2(relativeSigmaM, d));
   }
 
@@ -393,6 +480,12 @@ class EngineState {
     Micros? peerLastSeen,
     Vec2? relativePosition,
     double? relativeSigmaM,
+    double? relativeRangeM,
+    double? relativeBearingRad,
+    double? relativeBearingSigmaRad,
+    EstimateSource? rangeSource,
+    EstimateSource? bearingSource,
+    Map<EstimateSource, RelativeSolution>? sourceViews,
     Vec2? fusionRelativePosition,
     double? fusionRelativeSigmaM,
     GlobalRelative? globalRelative,
@@ -447,6 +540,13 @@ class EngineState {
         peerLastSeen: peerLastSeen ?? this.peerLastSeen,
         relativePosition: relativePosition ?? this.relativePosition,
         relativeSigmaM: relativeSigmaM ?? this.relativeSigmaM,
+        relativeRangeM: relativeRangeM ?? this.relativeRangeM,
+        relativeBearingRad: relativeBearingRad ?? this.relativeBearingRad,
+        relativeBearingSigmaRad:
+            relativeBearingSigmaRad ?? this.relativeBearingSigmaRad,
+        rangeSource: rangeSource ?? this.rangeSource,
+        bearingSource: bearingSource ?? this.bearingSource,
+        sourceViews: sourceViews ?? this.sourceViews,
         fusionRelativePosition:
             fusionRelativePosition ?? this.fusionRelativePosition,
         fusionRelativeSigmaM: fusionRelativeSigmaM ?? this.fusionRelativeSigmaM,
@@ -559,6 +659,16 @@ class EngineStats {
   /// the user had to think about it.
   final int autoTogetherResets;
 
+  /// Times a satellite fix pair was withheld because signal strength said it
+  /// could not be right.
+  ///
+  /// The diagnostic this exists for is a specific and otherwise invisible one:
+  /// on screen, "the satellites never had a fix" and "the satellites had a fix
+  /// and it was thrown away for being thirty metres wrong at touching distance"
+  /// look exactly the same — no arrow, a distance from somewhere else. Read
+  /// against [peerGpsFixes], this separates them.
+  final int satelliteVetoes;
+
   /// Peer packets that could not be turned into a hop of the peer's path,
   /// because time went backwards or the peer restarted its dead reckoning.
   ///
@@ -584,6 +694,7 @@ class EngineStats {
     this.walkTogetherFixes = 0,
     this.bleRangeUpdates = 0,
     this.autoTogetherResets = 0,
+    this.satelliteVetoes = 0,
     this.peerDiscontinuities = 0,
   });
 
@@ -611,6 +722,7 @@ class EngineStats {
         'peerGaps': peerDiscontinuities,
         'bleRange': bleRangeUpdates,
         'autoTogether': autoTogetherResets,
+        'satVeto': satelliteVetoes,
       };
 
   @override

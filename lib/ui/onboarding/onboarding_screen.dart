@@ -31,7 +31,22 @@ class OnboardingScreen extends StatefulWidget {
   /// carry on without them.
   final VoidCallback onDone;
 
-  const OnboardingScreen({super.key, required this.onDone});
+  /// Called when the user names themselves, which onboarding asks once.
+  ///
+  /// Fires as the name page is left rather than at the end, so a user who backs
+  /// out of the permission ask still keeps what they typed.
+  final ValueChanged<String> onName;
+
+  /// What the name field starts with — non-empty only if onboarding is being
+  /// shown again to someone who has already been through it.
+  final String userName;
+
+  const OnboardingScreen({
+    super.key,
+    required this.onDone,
+    required this.onName,
+    this.userName = '',
+  });
 
   @override
   State<OnboardingScreen> createState() => _OnboardingScreenState();
@@ -44,6 +59,9 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   PermissionStatus _status = const PermissionStatus();
   bool _asking = false;
   int _page = 0;
+
+  late final TextEditingController _name =
+      TextEditingController(text: widget.userName);
 
   /// The explanatory pages, before the permission ask.
   static const List<_Page> _intro = [
@@ -73,7 +91,11 @@ class _OnboardingScreenState extends State<OnboardingScreen>
     ),
   ];
 
-  int get _pageCount => _intro.length + 1;
+  /// The intro pages, then the name, then the permission ask.
+  int get _pageCount => _intro.length + 2;
+
+  /// Index of the page that asks for a name.
+  int get _namePage => _intro.length;
 
   @override
   void initState() {
@@ -85,6 +107,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   @override
   void dispose() {
     _pages.dispose();
+    _name.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -109,7 +132,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
       _status = status;
       _asking = false;
     });
-    if (status.ready) widget.onDone();
+    if (status.ready) {
+      widget.onName(_name.text.trim());
+      widget.onDone();
+    }
   }
 
   void _next() {
@@ -149,13 +175,22 @@ class _OnboardingScreenState extends State<OnboardingScreen>
               child: PageView.builder(
                 controller: _pages,
                 itemCount: _pageCount,
-                onPageChanged: (i) => setState(() => _page = i),
-                itemBuilder: (context, i) => i < _intro.length
-                    ? _IntroPage(page: _intro[i])
-                    // The action lives in the persistent footer below rather
-                    // than on the page, so the button does not move when the
-                    // permission state changes the page's height.
-                    : _PermissionsPage(status: _status),
+                onPageChanged: (i) {
+                  // Committed on the way past rather than on finishing, so a
+                  // user who abandons the permission ask still keeps their name.
+                  if (_page == _namePage && i != _namePage) {
+                    widget.onName(_name.text.trim());
+                  }
+                  setState(() => _page = i);
+                },
+                itemBuilder: (context, i) => switch (i) {
+                  _ when i < _intro.length => _IntroPage(page: _intro[i]),
+                  _ when i == _namePage => _NamePage(controller: _name),
+                  // The action lives in the persistent footer below rather
+                  // than on the page, so the button does not move when the
+                  // permission state changes the page's height.
+                  _ => _PermissionsPage(status: _status),
+                },
               ),
             ),
             _Dots(count: _pageCount, active: _page),
@@ -168,7 +203,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                       status: _status,
                       asking: _asking,
                       onRequest: _request,
-                      onDone: widget.onDone,
+                      onDone: () {
+                        widget.onName(_name.text.trim());
+                        widget.onDone();
+                      },
                     )
                   : FilledButton(
                       onPressed: _next,
@@ -227,6 +265,66 @@ class _IntroPage extends StatelessWidget {
 }
 
 /// The ask, with each permission's reason next to it.
+/// Asks for the user's name, once, and never again.
+///
+/// A whole page for one text field, and it earns it. This is the string the
+/// other phone shows for the rest of the pairing's life, and burying it in
+/// Settings would mean almost nobody sets it — leaving every pair looking at
+/// "your friend" and typing names by hand at each pairing, which is the state
+/// this replaces.
+///
+/// Skippable. An unnamed user gets a working app and a friend who sees the
+/// fallback, which is a much better outcome than a wall between them and the
+/// thing they installed the app to do.
+class _NamePage extends StatelessWidget {
+  final TextEditingController controller;
+
+  const _NamePage({required this.controller});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: Spacing.xl),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('What should we call you?', style: theme.textTheme.headlineSmall),
+          const SizedBox(height: Spacing.sm),
+          Text(
+            'Your friend\'s phone shows this instead of "your friend". It is '
+            'sent to them once you are connected, and to nobody else.',
+            style: theme.textTheme.bodyMedium
+                ?.copyWith(color: context.mutedColor),
+          ),
+          const SizedBox(height: Spacing.xl),
+          TextField(
+            controller: controller,
+            textCapitalization: TextCapitalization.words,
+            textInputAction: TextInputAction.done,
+            autofocus: false,
+            // Matches the truncation in the wire format, so what is typed is
+            // what arrives.
+            maxLength: 24,
+            decoration: const InputDecoration(
+              labelText: 'Your name',
+              hintText: 'Arnav',
+              counterText: '',
+            ),
+          ),
+          const SizedBox(height: Spacing.sm),
+          Text(
+            'You can skip this and set it later in Settings.',
+            style:
+                theme.textTheme.bodySmall?.copyWith(color: context.mutedColor),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _PermissionsPage extends StatelessWidget {
   final PermissionStatus status;
 

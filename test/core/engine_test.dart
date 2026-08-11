@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:offline_location/core/engine.dart';
 import 'package:offline_location/core/engine_config.dart';
 import 'package:offline_location/core/events.dart';
+import 'package:offline_location/core/fusion/source_selection.dart';
 import 'package:offline_location/core/model.dart';
 import 'package:offline_location/core/types.dart';
 
@@ -38,6 +39,22 @@ PeerPacketEvent _peerPacket(
         pressurePa: pressurePa,
       ),
     );
+
+/// Gives the engine a heading it is willing to state.
+///
+/// Needed wherever a UWB bearing is under test: the radio reports azimuth in the
+/// *device* frame, so without our own facing there is nothing to add it to and
+/// no local-frame bearing can be produced. Aligning is the cheapest way to get
+/// one — it declares the current facing to be local north.
+void _align(Engine e, int t) {
+  e.handle(AttitudeEvent(t, attitude: Quat.identity));
+  e.handle(UserActionEvent(t, action: UserAction.align));
+  // A second sample after the alignment, because the engine caches heading and
+  // its sigma from the attitude path rather than recomputing them on demand —
+  // so the alignment is not visible in the cached copy until the next sample
+  // arrives. Live that is 20 ms away; here it has to be asked for.
+  e.handle(AttitudeEvent(t + 1, attitude: Quat.identity));
+}
 
 void main() {
   group('time handling', () {
@@ -110,11 +127,35 @@ void main() {
     });
 
     test('a fresh UWB fix outranks the link tier', () {
+      // The tier names where the *direction* comes from, so a UWB fix reaches
+      // `ranged` only when it can actually supply one: the radio resolved an
+      // azimuth, and this phone knows its own facing well enough to turn that
+      // device-frame angle into a local-frame bearing.
       final e = _engine(caps: _iphone);
       e.handle(const LinkEvent(0, state: LinkState.connected, rssi: -60));
       e.handle(_peerPacket(_sec(1)));
+      _align(e, _sec(1));
       e.handle(UwbEvent(_sec(2), distanceM: 8.0, azimuthRad: 0.3));
       expect(e.snapshot().tier, RangingTier.ranged);
+      expect(e.snapshot().bearingSource, EstimateSource.uwb);
+    });
+
+    test('a UWB fix the radio could not point along is not the ranged tier', () {
+      // The pocket case. A null azimuth is the platform saying it could not
+      // resolve the geometry, so there is no UWB direction to name — the
+      // distance is still used, at a much larger sigma, and the arrow comes
+      // from wherever else it can.
+      final e = _engine(caps: _iphone);
+      e.handle(const LinkEvent(0, state: LinkState.connected, rssi: -60));
+      e.handle(_peerPacket(_sec(1)));
+      _align(e, _sec(1));
+      e.handle(UwbEvent(_sec(2), distanceM: 8.0));
+
+      final s = e.snapshot();
+      expect(s.tier, RangingTier.linked);
+      expect(s.bearingSource, isNot(EstimateSource.uwb));
+      expect(s.rangeSource, EstimateSource.uwb,
+          reason: 'the distance is still the best one available');
     });
 
     test('UWB expires back to linked without dropping further', () {
@@ -123,7 +164,8 @@ void main() {
       // stale while BLE is still healthy.
       final e = _engine(caps: _iphone);
       e.handle(const LinkEvent(0, state: LinkState.connected, rssi: -60));
-      e.handle(UwbEvent(_sec(1), distanceM: 8.0));
+      _align(e, 0);
+      e.handle(UwbEvent(_sec(1), distanceM: 8.0, azimuthRad: 0.3));
 
       e.handle(_peerPacket(_sec(3)));
       expect(e.snapshot().tier, RangingTier.ranged,
@@ -159,9 +201,16 @@ void main() {
       e.handle(UserActionEvent(_sec(120), action: UserAction.rendezvous));
 
       final s = e.snapshot();
-      expect(s.relativePosition, isNotNull);
-      expect(s.relativePosition!.norm, lessThan(0.01));
+      // The *distance* collapses, and that is what a rendezvous asserts. The
+      // direction does not come with it and cannot: two people face to face
+      // have learnt nothing about which way is which, and at zero separation
+      // there is no bearing to state at all — so the composed vector is null
+      // while the range is a confident zero. Reporting a bearing here would be
+      // reporting atan2(0, 0) as though it meant something.
+      expect(s.relativeRangeM, isNotNull);
+      expect(s.relativeRangeM!, lessThan(0.01));
       expect(s.relativeSigmaM, lessThan(1.0));
+      expect(s.rangeSource, EstimateSource.steps);
       expect(s.lastRendezvous, _sec(120));
       expect(s.timeSinceRendezvous, Duration.zero);
     });
@@ -470,6 +519,118 @@ void main() {
       expect(e.snapshot().rendezvousProposed, isTrue,
           reason: 'it still offers; it just does not act');
       expect(e.snapshot().bleRangeM, isNotNull);
+    });
+  });
+
+  group('signal strength contradicting the satellites', () {
+    // Two phones on a table indoors. Both receivers hand back a fix from
+    // somewhere in a twenty-metre cloud, the clouds are independent because the
+    // error is multipath off two different walls, and the difference between
+    // them is thirty metres of nothing. Meanwhile the two radios are ten
+    // centimetres apart and say so.
+    //
+    // This is the case the whole veto exists for, and it is the one that was
+    // reported: side by side, thirty metres on screen.
+
+    /// Feeds a strong steady link, which is what makes signal strength willing
+    /// to state a distance at all.
+    void touching(Engine e, {int rssi = -55}) {
+      for (var i = 0; i < 5; i++) {
+        e.handle(
+            LinkEvent(_sec(i * 2.0), state: LinkState.connected, rssi: rssi));
+      }
+    }
+
+    /// One fix each, [apartM] metres apart on the ground, both claiming
+    /// [accuracyM]. No walk, so no frame rotation — the separation is the only
+    /// thing under test here and it never needed one.
+    void fixes(Engine e,
+        {required double apartM, double accuracyM = 20, int t = 0}) {
+      e.handle(GpsEvent(t,
+          latitude: 19.0760, longitude: 72.8777, accuracyM: accuracyM));
+      // A tenth of a degree of latitude is 11.1 km, so metres divide straight
+      // in. Longitude would need the cosine and is avoided for that reason.
+      e.handle(PeerGpsEvent(t,
+          latitude: 19.0760 + apartM / 111320.0,
+          longitude: 72.8777,
+          accuracyM: accuracyM,
+          ageMicros: 0));
+    }
+
+    test('a thirty-metre fix pair loses to a radio that says otherwise', () {
+      final e = _engine();
+      touching(e);
+      fixes(e, apartM: 30, t: _sec(9));
+
+      final s = e.snapshot();
+      expect(s.bleRangeM, isNotNull);
+      expect(s.rangeSource, isNot(EstimateSource.satellites),
+          reason: 'they cannot both be right, and only one measured a gap');
+      expect(s.distanceM!, lessThan(10),
+          reason: 'the radio is the one that had a ten-centimetre path');
+    });
+
+    test('the satellites still answer when nothing contradicts them', () {
+      // Same fix pair, no link at all. A source is not withheld for being
+      // imprecise — only for being caught out.
+      final e = _engine();
+      fixes(e, apartM: 30, t: _sec(9));
+
+      final s = e.snapshot();
+      expect(s.rangeSource, EstimateSource.satellites);
+      expect(s.distanceM!, closeTo(30, 1.0));
+    });
+
+    test('a bouncing radio is in no position to overrule anything', () {
+      final e = _engine();
+      for (var i = 0; i < 8; i++) {
+        e.handle(LinkEvent(_sec(i * 2.0),
+            state: LinkState.connected, rssi: i.isEven ? -45 : -80));
+      }
+      fixes(e, apartM: 30, t: _sec(15));
+
+      expect(e.snapshot().stats.satelliteVetoes, 0,
+          reason: 'a channel that is flapping has not measured a distance');
+    });
+
+    test('an ordinary disagreement is not treated as a contradiction', () {
+      // The two sources differ by a few metres, which is what two honest
+      // sources with these error bars do. Vetoing here would throw away the one
+      // source whose error does not grow with the length of the night.
+      final e = _engine();
+      fixes(e, apartM: 2, accuracyM: 6, t: 0);
+      touching(e);
+
+      expect(e.snapshot().stats.satelliteVetoes, 0,
+          reason: 'compatible with the radio, so free to lose on sigma instead');
+      expect(e.snapshot().sourceViews[EstimateSource.satellites]!.rangeM,
+          isNotNull);
+    });
+
+    test('the diagnostic view shows what the satellites said, veto or not', () {
+      // The satellites page exists to make disagreement visible. A panel that
+      // blanks because a *different* sensor is working cannot do that.
+      final e = _engine();
+      touching(e);
+      fixes(e, apartM: 30, t: _sec(9));
+
+      final s = e.snapshot();
+      expect(s.rangeSource, isNot(EstimateSource.satellites));
+      expect(s.sourceViews[EstimateSource.satellites]!.rangeM, closeTo(30, 1.0),
+          reason: 'the page reports the measurement, not the verdict on it');
+    });
+
+    test('a withheld fix pair is counted, not silently dropped', () {
+      // On screen "the sky was never good enough" and "the sky was fine and the
+      // answer was thrown away" look identical. This is what separates them.
+      final e = _engine();
+      fixes(e, apartM: 30, t: 0);
+      touching(e);
+
+      expect(e.snapshot().stats.satelliteVetoes, greaterThan(0));
+      expect(e.snapshot().stats.satelliteVetoes,
+          e.snapshot().stats.satelliteVetoes,
+          reason: 'snapshot is a pure query and must not advance the count');
     });
   });
 }

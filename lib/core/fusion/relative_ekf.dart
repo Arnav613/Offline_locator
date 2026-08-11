@@ -118,6 +118,54 @@ class RelativeEkf {
   /// direction the error is actually worst in.
   double get positionSigmaM => math.sqrt(_largestPositionEigenvalue());
 
+  /// One-sigma on the *length* of the relative vector, metres.
+  ///
+  /// Not the same number as [positionSigmaM], and the difference is the whole
+  /// reason both exist. That one is the worst principal axis of the positional
+  /// block — the right answer for a cone that must not exclude the direction the
+  /// error is worst in. This one is the along-track component alone, which is
+  /// what a *distance* from some other source would be compared against. A pair
+  /// who have walked a long way apart in a straight line have a large
+  /// cross-track error and a much smaller along-track one, and charging the
+  /// former to a distance comparison would lose that comparison on an error the
+  /// distance does not have.
+  ///
+  /// Below [FusionConfig.minBearingDistanceM] this falls back to
+  /// [positionSigmaM] rather than projecting, because there is no direction to
+  /// project onto — the same degeneracy that makes [updateUwbRange] refuse
+  /// there.
+  ///
+  /// Note the fallback rather than a refusal, which is the opposite of what the
+  /// *update* methods do, and deliberately. A measurement at zero separation is
+  /// unusable because the Jacobian has no direction in it. A *report* at zero
+  /// separation is the best-determined number the filter ever produces — the
+  /// pair have just met — and refusing to state it would blank the display at
+  /// the one moment it is certainly right.
+  double get rangeSigmaM {
+    final dist = math.sqrt(_dx * _dx + _dy * _dy);
+    if (dist < config.minBearingDistanceM) return positionSigmaM;
+    return math.sqrt(_innovationCovariance(_dx / dist, _dy / dist, 0, 0));
+  }
+
+  /// One-sigma on the *direction* to the peer, radians.
+  ///
+  /// Taken through the bearing measurement row rather than off the covariance
+  /// diagonal, so it carries the position/frame-offset correlation that
+  /// [predictPeer] builds — the same correlation that lets a rendezvous correct
+  /// theta. A number read off the diagonal would miss it and understate how
+  /// uncertain the direction really is.
+  ///
+  /// Infinite below [FusionConfig.minBearingDistanceM]: the bearing Jacobian
+  /// goes as 1/distance, so at half a metre the direction is not determined at
+  /// all, which is exactly why [updateUwbAzimuth] refuses to update there.
+  double get bearingSigmaRad {
+    final distSq = _dx * _dx + _dy * _dy;
+    final dist = math.sqrt(distSq);
+    if (dist < config.minBearingDistanceM) return double.infinity;
+    return math.sqrt(
+        _innovationCovariance(_dy / distSq, -_dx / distSq, 0, 0));
+  }
+
   /// Rotation from the peer's frame into ours, radians, counter-clockwise.
   double get frameOffsetRad => _theta;
 
@@ -329,7 +377,23 @@ class RelativeEkf {
   ///
   /// Returns false when the pair are close enough that the range Jacobian is
   /// degenerate; see [FusionConfig.minBearingDistanceM] for the same argument.
-  bool updateUwbRange(Micros t, double rangeM, {double? sigmaM}) {
+  ///
+  /// Also refuses a reading that pushes the pair further apart than
+  /// [FusionConfig.uwbInnovationToleranceM] allows. UWB was treated as ground
+  /// truth for a long time and did not need that guard; it needs it now, because
+  /// a blocked direct path does not produce a noisy distance but a
+  /// systematically long one — the receiver ends up timing a reflection — and
+  /// systematic error is exactly what a Kalman update cannot average away. The
+  /// gate is one-sided for the same reason it is one-sided in
+  /// [updateBleRange]: obstruction can only ever lengthen a measured path,
+  /// never shorten it, so a reading that says "nearer" is hard to fake and is
+  /// let through freely.
+  bool updateUwbRange(
+    Micros t,
+    double rangeM, {
+    double? sigmaM,
+    double? innovationToleranceM,
+  }) {
     final dist = math.sqrt(_dx * _dx + _dy * _dy);
     if (dist < config.minBearingDistanceM) {
       // The gradient of distance with respect to position is a unit vector
@@ -337,8 +401,18 @@ class RelativeEkf {
       // Anchoring on it anyway is what makes a filter spin.
       return false;
     }
+
+    final innovation = rangeM - dist;
+    // Only gated once the filter has been anchored. Before that the prior is
+    // "could be anywhere" and no reading should have to argue with it — the
+    // same carve-out, and the same reasoning, as in [updateBleRange].
+    if (_anchored &&
+        innovation > (innovationToleranceM ?? config.uwbInnovationToleranceM)) {
+      return false;
+    }
+
     final s = sigmaM ?? config.uwbRangeSigmaM;
-    _scalarUpdate(_dx / dist, _dy / dist, 0, rangeM - dist, s * s);
+    _scalarUpdate(_dx / dist, _dy / dist, 0, innovation, s * s);
     _anchored = true;
     _uwbUpdates++;
     _lastUpdate = FusionUpdate.uwbRange;

@@ -6,6 +6,7 @@ import '../core/types.dart';
 import 'ble_transport.dart';
 import 'control_frame.dart';
 import 'packet_codec.dart';
+import 'rssi_report_frame.dart';
 
 /// Tunables for the link. Separate from [EngineConfig] because none of these
 /// affect the estimate — they are radio policy, and changing them must never
@@ -24,8 +25,21 @@ class LinkConfig {
   /// fix, at the cost of radio time across a six-hour night.
   final Duration gnssBroadcastInterval;
 
-  /// How often to sample RSSI. Slow on purpose — it is only ever asked to
-  /// answer "are we touching?", and that is not a fast-moving question.
+  /// How often to sample RSSI.
+  ///
+  /// Sets the floor on how fast the pair can be declared together, which is the
+  /// only thing this number really controls. `BleRangeEstimator` will not call
+  /// itself stable until it holds `minSamples` readings, and
+  /// `Engine._applyAutoTogether` will not fire until it does — so the earliest
+  /// possible detection is `minSamples * rssiInterval`, whatever the rendezvous
+  /// still-duration is set to. At the old two seconds that floor was six, which
+  /// silently outranked a five-second still-duration and made the pair stand
+  /// around waiting for a reset that was gated on something else entirely.
+  ///
+  /// Matched to [sendInterval] rather than made faster than it: a reading per
+  /// packet is as fine-grained as the link itself, and going below that would
+  /// spend radio time resolving a question — "are we touching?" — that does not
+  /// move faster than a person can walk.
   final Duration rssiInterval;
 
   /// Reconnect backoff, doubling from [reconnectBackoffMin] to
@@ -56,7 +70,7 @@ class LinkConfig {
   const LinkConfig({
     this.sendInterval = const Duration(milliseconds: 500),
     this.gnssBroadcastInterval = const Duration(seconds: 2),
-    this.rssiInterval = const Duration(seconds: 2),
+    this.rssiInterval = const Duration(milliseconds: 500),
     this.reconnectBackoffMin = const Duration(seconds: 1),
     this.reconnectBackoffMax = const Duration(seconds: 20),
     this.connectTimeout = const Duration(seconds: 10),
@@ -236,6 +250,10 @@ class LinkManager {
       case BleRssiSample():
         // Recorded as a link event so the rendezvous gate can replay exactly.
         _pending.add(LinkEvent(event.t, state: _reportedState, rssi: event.rssi));
+        // Only we can measure this, so the peer is relying on us to pass it on.
+        // See [ControlFrameType.rssiReport]. Latched rather than sent from here
+        // because this path is synchronous and sending is not; [tick] posts it.
+        if (_role == BleRole.central) _rssiToRelay = event.rssi;
       case BleTransportError():
         _onError(event);
     }
@@ -264,6 +282,9 @@ class LinkManager {
     if (_phase == BleLinkPhase.ready) {
       await _maybeSend(now);
       await _maybeSampleRssi(now);
+      // After the request, so a reading that landed since the last tick goes
+      // out on this one rather than waiting for the next.
+      await _maybeRelayRssi();
       return;
     }
 
@@ -329,6 +350,12 @@ class LinkManager {
         // fragments from the connection after it: the discovery token in the
         // first half belongs to a session the peer has already torn down.
         _reassembler.reset();
+        // A reading measured on the connection that just dropped describes a
+        // channel that no longer exists. Relaying it after the reconnect would
+        // hand the peer a strong sample from a moment the pair may since have
+        // walked apart in — and a strong sample is precisely what triggers a
+        // rendezvous reset.
+        _rssiToRelay = null;
         _scheduleRetry(e.t);
         _setState(e.t, LinkState.disconnected);
 
@@ -349,7 +376,16 @@ class LinkManager {
     // entirely fictional peer position.
     if (ControlFrameCodec.isControlFrame(e.data)) {
       final message = _reassembler.add(e.data);
-      if (message != null) onControlMessage?.call(message);
+      if (message == null) return;
+      // Handled here rather than passed up, because it is not a message about
+      // the session at all — it is this layer patching a hole in its own
+      // transport, and the layers above should go on seeing signal strength
+      // arrive exactly as they do on the phone that can measure it.
+      if (message.type == ControlFrameType.rssiReport) {
+        _onRelayedRssi(e.t, message.payload);
+        return;
+      }
+      onControlMessage?.call(message);
       return;
     }
 
@@ -442,6 +478,55 @@ class LinkManager {
     _lastRssi = now;
     await transport.requestRssi();
   }
+
+  /// The last reading the central measured but has not yet passed on, or null
+  /// when there is nothing new to send. See [ControlFrameType.rssiReport].
+  int? _rssiToRelay;
+
+  /// Hands our measured signal strength to the peer, which cannot measure it.
+  ///
+  /// Sends each reading at most once — the latch is cleared here, not on a
+  /// timer — so the peer's sample rate matches ours rather than the tick rate,
+  /// and a link that stops producing readings stops producing relays instead of
+  /// repeating a stale one as though it were fresh.
+  ///
+  /// Fire and forget, like every other control frame. A dropped relay costs the
+  /// peer one sample out of the several its stability window needs, which the
+  /// next one replaces.
+  Future<void> _maybeRelayRssi() async {
+    final rssi = _rssiToRelay;
+    if (rssi == null) return;
+    _rssiToRelay = null;
+    await sendControl(ControlFrameType.rssiReport, RssiReportFrame.encode(rssi));
+  }
+
+  /// Takes the central's reading as our own.
+  ///
+  /// Guarded on the role so the two phones cannot relay to each other: a
+  /// central that accepted these would feed its own measurement back through
+  /// the peer and count it twice, and the stability window would then be
+  /// looking at two views of one sample and calling the agreement evidence.
+  ///
+  /// A frame that will not decode is dropped rather than guessed at. A
+  /// fabricated strong reading here is not cosmetic — it is what makes two
+  /// phones across a venue decide they have met and zero the estimate that was
+  /// correctly telling them otherwise.
+  void _onRelayedRssi(Micros t, Uint8List payload) {
+    if (_role == BleRole.central) return;
+    try {
+      final rssi = RssiReportFrame.decode(payload);
+      _rssiRelaysReceived++;
+      _pending.add(LinkEvent(t, state: _reportedState, rssi: rssi));
+    } on PacketFormatException {
+      _packetsRejected++;
+    }
+  }
+
+  /// How many relayed readings this phone has accepted. Zero on the central,
+  /// and zero on a peripheral whose peer is running a build without the frame —
+  /// which is the tell for the failure this was written to fix.
+  int get rssiRelaysReceived => _rssiRelaysReceived;
+  int _rssiRelaysReceived = 0;
 
   Future<void> _maybeRotateId(Micros now) async {
     final last = _lastIdRotation;

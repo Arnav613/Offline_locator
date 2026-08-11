@@ -2,8 +2,10 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:offline_location/ble/ble_transport.dart';
+import 'package:offline_location/ble/control_frame.dart';
 import 'package:offline_location/ble/link_manager.dart';
 import 'package:offline_location/ble/packet_codec.dart';
+import 'package:offline_location/ble/rssi_report_frame.dart';
 import 'package:offline_location/core/events.dart';
 import 'package:offline_location/core/model.dart';
 import 'package:offline_location/core/types.dart';
@@ -441,6 +443,152 @@ void main() {
       await connected(f);
       expect(f.manager.drainEvents(), isNotEmpty);
       expect(f.manager.drainEvents(), isEmpty);
+    });
+  });
+
+  group('relaying RSSI to the peripheral', () {
+    // Only the central can measure signal strength on a live link: both
+    // platforms' APIs hang it off the central-role handle and CoreBluetooth
+    // offers the peripheral no equivalent at all. Without the relay the
+    // peripheral-role phone reads nothing, so it gets no BLE distance and can
+    // never be told it has found anyone.
+
+    /// Connects as central. A peer ID below ours wins us the election.
+    Future<LinkManager> asCentral(
+            ({LinkManager manager, FakeBleTransport transport}) f) =>
+        connected(f, peerId: lowerPeerId);
+
+    /// Connects as peripheral, which is the half that cannot measure.
+    Future<LinkManager> asPeripheral(
+            ({LinkManager manager, FakeBleTransport transport}) f) =>
+        connected(f, peerId: higherPeerId);
+
+    List<Uint8List> relays(FakeBleTransport t) =>
+        t.sent.where(ControlFrameCodec.isControlFrame).where((f) {
+          final m = ControlFrameReassembler().add(f);
+          return m != null && m.type == ControlFrameType.rssiReport;
+        }).toList();
+
+    int? relayedValue(FakeBleTransport t) {
+      final frames = relays(t);
+      if (frames.isEmpty) return null;
+      final m = ControlFrameReassembler().add(frames.last);
+      return RssiReportFrame.decode(m!.payload);
+    }
+
+    test('the central passes its reading on', () async {
+      final f = build();
+      await asCentral(f);
+      expect(f.manager.role, BleRole.central);
+
+      f.manager.onTransportEvent(BleRssiSample(3 * second, -42));
+      await f.manager.tick(3 * second);
+
+      expect(relayedValue(f.transport), -42);
+    });
+
+    test('the peripheral does not, so the two cannot volley', () async {
+      // A central that relayed to a central would feed its own measurement back
+      // through the peer and count it twice, and the stability window would be
+      // looking at two views of one sample and calling the agreement evidence.
+      final f = build();
+      await asPeripheral(f);
+      expect(f.manager.role, BleRole.peripheral);
+
+      f.manager.onTransportEvent(BleRssiSample(3 * second, -42));
+      await f.manager.tick(3 * second);
+
+      expect(relays(f.transport), isEmpty);
+    });
+
+    test('each reading goes out exactly once', () async {
+      // Repeating a latched value on every tick would hand the peer a fabricated
+      // sample rate, and its stability gate counts samples.
+      final f = build();
+      await asCentral(f);
+
+      f.manager.onTransportEvent(BleRssiSample(3 * second, -42));
+      await f.manager.tick(3 * second);
+      await f.manager.tick(4 * second);
+      await f.manager.tick(5 * second);
+
+      expect(relays(f.transport).length, 1);
+    });
+
+    test('a relayed reading becomes a link event on the peripheral', () async {
+      // The point of the whole exercise: downstream of here the peripheral sees
+      // signal strength arriving exactly as the phone that measured it does.
+      final f = build();
+      await asPeripheral(f);
+      f.manager.drainEvents();
+
+      f.manager.onTransportEvent(BlePacketReceived(
+        3 * second,
+        ControlFrameCodec.encode(
+          ControlFrameType.rssiReport,
+          RssiReportFrame.encode(-38),
+          messageId: 1,
+        ).single,
+      ));
+
+      final events = f.manager.drainEvents().whereType<LinkEvent>().toList();
+      expect(events, hasLength(1));
+      expect(events.single.rssi, -38);
+      expect(f.manager.rssiRelaysReceived, 1);
+    });
+
+    test('the central ignores one, however it arrives', () async {
+      final f = build();
+      await asCentral(f);
+      f.manager.drainEvents();
+
+      f.manager.onTransportEvent(BlePacketReceived(
+        3 * second,
+        ControlFrameCodec.encode(
+          ControlFrameType.rssiReport,
+          RssiReportFrame.encode(-38),
+          messageId: 1,
+        ).single,
+      ));
+
+      expect(f.manager.drainEvents().whereType<LinkEvent>(), isEmpty);
+      expect(f.manager.rssiRelaysReceived, 0);
+    });
+
+    test('a corrupt frame is dropped, not guessed at', () async {
+      // A fabricated strong reading is not cosmetic here — it is what makes two
+      // phones across a venue decide they have met and zero the estimate that
+      // was correctly telling them otherwise.
+      final f = build();
+      await asPeripheral(f);
+      f.manager.drainEvents();
+
+      f.manager.onTransportEvent(BlePacketReceived(
+        3 * second,
+        ControlFrameCodec.encode(
+          ControlFrameType.rssiReport,
+          Uint8List.fromList([99, 0]), // wrong version
+          messageId: 1,
+        ).single,
+      ));
+
+      expect(f.manager.drainEvents().whereType<LinkEvent>(), isEmpty);
+      expect(f.manager.rssiRelaysReceived, 0);
+    });
+
+    test('a reading from a dropped connection is not relayed after it', () async {
+      // It describes a channel that no longer exists, and the pair may have
+      // walked apart in the meantime — while a strong sample is exactly what
+      // triggers a rendezvous reset.
+      final f = build();
+      await asCentral(f);
+
+      f.manager.onTransportEvent(BleRssiSample(3 * second, -30));
+      f.manager.onTransportEvent(const BleConnectionChanged(
+          4 * second, phase: BleLinkPhase.disconnected));
+      await f.manager.tick(5 * second);
+
+      expect(relays(f.transport), isEmpty);
     });
   });
 }

@@ -51,6 +51,47 @@ class GnssConfig {
   /// otherwise draws a narrow cone on a wide answer.
   final double minFrameSigmaRad;
 
+  /// Fixes each end's *measured* wander must be built from before it is
+  /// believed. Below this the claimed accuracy stands unchallenged.
+  final int minResidualPoints;
+
+  /// How much of the two receivers' error is treated as shared, when the sky is
+  /// good enough to justify treating any of it that way. See
+  /// [GlobalLocator.solve] for where this enters and
+  /// [commonModeMaxResidualM] for when it is allowed to.
+  ///
+  /// The physics: two receivers within a few hundred metres of each other see
+  /// the same satellites through the same ionosphere with the same broadcast
+  /// ephemeris, and those terms dominate the error budget under open sky. They
+  /// subtract out of the difference, so the separation is measured better than
+  /// either position is known — which is the entire principle differential GNSS
+  /// runs on.
+  ///
+  /// 0.7 rather than the 0.9-plus a survey-grade pair would earn, because this
+  /// is the position domain rather than the measurement domain. Two phones
+  /// hand back positions their own receivers have already smoothed, by
+  /// undisclosed filters, from constellations that may not even be the same set
+  /// — so the common part of the error is real and is nowhere near the whole of
+  /// it. Erring low costs a little precision; erring high invents it.
+  final double commonModeRho;
+
+  /// The gate on [commonModeRho], metres of measured wander.
+  ///
+  /// Common-mode cancellation is a claim about *why* two receivers are wrong,
+  /// and it is only true while the dominant error is the sky. Indoors and in
+  /// street canyons the dominant error is multipath, which is a property of the
+  /// individual building each phone is standing next to and correlates between
+  /// two handsets not at all — one can be reflecting off a lift shaft while the
+  /// other has a window. Applying a common-mode credit there would shrink the
+  /// stated uncertainty exactly where it is least deserved, which is the failure
+  /// this threshold exists to prevent.
+  ///
+  /// So the credit is earned rather than assumed: both ends must be *observed*
+  /// to be wandering less than this before any of their error is treated as
+  /// shared. Below the observation threshold ([minResidualPoints]) no credit is
+  /// given at all, and the sigma is the plain quadrature sum it has always been.
+  final double commonModeMaxResidualM;
+
   const GnssConfig({
     this.enabled = true,
     this.maxAccuracyM = 20.0,
@@ -60,6 +101,9 @@ class GnssConfig {
     this.minFrameSpreadM = 8.0,
     this.minFrameCoherence = 0.5,
     this.minFrameSigmaRad = 0.09,
+    this.minResidualPoints = 8,
+    this.commonModeRho = 0.7,
+    this.commonModeMaxResidualM = 8.0,
   });
 }
 
@@ -104,39 +148,87 @@ class GlobalRelative {
 
   /// The same vector rotated into our own local frame, so it is drop-in
   /// comparable with everything the relative filter produces.
-  final Vec2 vectorLocal;
+  ///
+  /// **Null when the frame rotation has not been solved**, which is the ordinary
+  /// state of a pair who have been standing still — the rotation is fitted from
+  /// walking and there is nothing to fit. The separation survives that; the
+  /// direction does not. See [GlobalLocator.solve].
+  final Vec2? vectorLocal;
 
-  /// One-sigma on the separation, metres. Both receivers' claimed accuracies
-  /// added in quadrature, plus what the frame rotation's own uncertainty costs
-  /// at this distance.
+  /// One-sigma on the whole vector, metres. Both receivers' claimed accuracies
+  /// added in quadrature, plus — when there is a rotation at all — what its own
+  /// uncertainty costs at this distance.
+  ///
+  /// This is the positional error of the *vector*, which is what the drift
+  /// comparison wants. It is deliberately not what a distance readout wants;
+  /// see [separationSigmaM].
   final double sigmaM;
 
+  /// One-sigma on the separation alone, metres: the two receivers' accuracies
+  /// in quadrature and nothing else.
+  ///
+  /// Split out from [sigmaM] because the rotation cost folded into that one is a
+  /// *bearing* error. Getting north wrong swings where the peer is drawn; it
+  /// does not change how far away they are. Charging it to a distance overstates
+  /// the distance's error, which matters now that distances from different
+  /// sources are compared against each other by exactly that number.
+  final double separationSigmaM;
+
   /// Rotation taken from our local frame to true north, radians, and its
-  /// one-sigma. Solved from our own track against our own fixes.
-  final double frameRotationRad;
-  final double frameRotationSigmaRad;
+  /// one-sigma. Solved from our own track against our own fixes. Both null
+  /// together with [vectorLocal].
+  final double? frameRotationRad;
+  final double? frameRotationSigmaRad;
 
   /// How old each fix was at [t].
   final Duration selfFixAge;
   final Duration peerFixAge;
 
-  /// The worse of the two claimed accuracies, metres. The honest headline for
-  /// "how good is the sky right now".
+  /// The worse of the two *effective* accuracies, metres — claimed or measured,
+  /// whichever was worse on each end. The honest headline for "how good is the
+  /// sky right now", and deliberately not the claimed figure: a receiver that
+  /// says 8 m while visibly wandering 25 m is not describing the sky, it is
+  /// describing its own optimism.
   final double worstAccuracyM;
+
+  /// What our own receiver was *observed* to be wandering, metres, or null
+  /// before enough fixes have accumulated to measure it. See
+  /// [GlobalLocator.selfResidualM].
+  final double? selfResidualM;
+
+  /// The same for the peer's receiver. See [GlobalLocator.peerResidualM].
+  final double? peerResidualM;
 
   const GlobalRelative({
     required this.t,
     required this.vectorEnu,
     required this.vectorLocal,
     required this.sigmaM,
+    required this.separationSigmaM,
     required this.frameRotationRad,
     required this.frameRotationSigmaRad,
     required this.selfFixAge,
     required this.peerFixAge,
     required this.worstAccuracyM,
+    required this.selfResidualM,
+    required this.peerResidualM,
   });
 
   double get distanceM => vectorEnu.norm;
+
+  /// Whether this fix can point as well as measure.
+  bool get hasBearing => vectorLocal != null;
+
+  /// Whether the separation is smaller than its own one-sigma — i.e. whether
+  /// this measurement can tell the peer apart from arm's length at all.
+  ///
+  /// Two fixes each good to 20 m that land 30 m apart have *not* measured a
+  /// 30 m separation. They have measured "somewhere between touching and about
+  /// sixty metres", and 30 is merely the middle of it. Printing that middle as a
+  /// distance is the one way this source lies, because the reader has no way to
+  /// know the number was never distinguishable from zero — which is exactly what
+  /// two phones sitting side by side indoors will produce.
+  bool get separationIndistinct => distanceM < separationSigmaM;
 
   /// Bearing to the peer, radians clockwise from **true** north. Unlike every
   /// other bearing in the app this one is absolute, and it is the only one that
@@ -157,6 +249,15 @@ class _FrameSample {
   final double accuracyM;
 
   const _FrameSample(this.t, this.estimate, this.enu, this.accuracyM);
+}
+
+/// One of the peer's fixes, kept only to measure how much their receiver
+/// wanders. See [GlobalLocator.peerResidualM].
+class _PeerSample {
+  final Micros t;
+  final Vec2 enu;
+
+  const _PeerSample(this.t, this.enu);
 }
 
 /// Turns two phones' GNSS fixes into the vector between them.
@@ -200,10 +301,14 @@ class GlobalLocator {
   Vec2? _peerEnu;
 
   final List<_FrameSample> _frameSamples = [];
+  final List<_PeerSample> _peerSamples = [];
 
   double? _frameRotationRad;
   double _frameRotationSigmaRad = double.infinity;
   bool _frameDirty = false;
+
+  double? _selfResidualM;
+  double? _peerResidualM;
 
   int _selfFixes = 0;
   int _peerFixes = 0;
@@ -230,6 +335,56 @@ class GlobalLocator {
     _refitFrame();
     return _frameRotationSigmaRad;
   }
+
+  /// How far our own fixes actually scatter about our own dead-reckoned track,
+  /// metres RMS, or null before the frame has been fitted even once.
+  ///
+  /// ## Why this is trusted over the number the receiver reports
+  ///
+  /// `accuracyM` is a *claim*, and the two platforms do not make the same one.
+  /// Android's `Location.accuracy` is a 68% horizontal radius from a receiver
+  /// running raw `GPS_PROVIDER`. iOS's `horizontalAccuracy` comes out of
+  /// CoreLocation, which fuses wifi and cell into the answer without saying so
+  /// and reports the confidence of the *fused* estimate — which indoors is
+  /// frequently a cheerful 10 m around a position forty metres from the truth.
+  /// Two phones differencing those two numbers in quadrature are combining
+  /// statistics that do not mean the same thing.
+  ///
+  /// This is a *measurement* instead, and it needs nothing from either platform.
+  /// [TrackFit] already fits the last few minutes of dead reckoning against the
+  /// same window of fixes, and its residual is what is left after the walk has
+  /// been explained — which over three minutes, with dead reckoning good to a
+  /// couple of metres, is very nearly the receiver's own wander. It was already
+  /// being computed for the rotation and thrown away.
+  ///
+  /// It is a lower bound, not the whole error: a fix cloud sitting steadily
+  /// fifteen metres off true has a small residual and a large bias, and nothing
+  /// on this phone can see that bias. That is why this *raises* the effective
+  /// accuracy and never lowers it.
+  double? get selfResidualM {
+    _refitFrame();
+    return _selfResidualM;
+  }
+
+  /// The same quantity for the peer's receiver, metres RMS, or null before
+  /// enough of their fixes have arrived.
+  ///
+  /// Measured differently, because we have no dead-reckoned track for their
+  /// phone to fit against — only the fixes themselves. So a constant-velocity
+  /// line is fitted through their recent positions and the scatter about *that*
+  /// is taken as the wander.
+  ///
+  /// Detrending matters and its absence would invert the result: raw dispersion
+  /// about a centroid reads a peer walking briskly in a straight line as an
+  /// enormously noisy receiver, which is the opposite of true and would make the
+  /// solution refuse hardest exactly when it works best. A line absorbs steady
+  /// motion and leaves the noise.
+  ///
+  /// What a line does *not* absorb is turning, so a peer walking a circle reads
+  /// noisier than they are. That is the acceptable direction to be wrong in —
+  /// it widens the stated uncertainty rather than narrowing it — and it is why
+  /// no attempt is made to fit anything cleverer than a line.
+  double? get peerResidualM => _peerResidualM;
 
   GlobalFix? get lastSelfFix => _selfFix;
   GlobalFix? get lastPeerFix => _peerFix;
@@ -276,18 +431,32 @@ class GlobalLocator {
       longitude: e.longitude,
       accuracyM: e.accuracyM,
     );
-    _peerEnu = plane.project(e.latitude, e.longitude);
+    final enu = plane.project(e.latitude, e.longitude);
+    _peerEnu = enu;
+
+    // Stamped with the fix's own instant, not its arrival: the residual below
+    // is fitted against time, and using arrival times would fold the link's
+    // jitter into a number that is supposed to describe their receiver.
+    _peerSamples.add(_PeerSample(e.t - e.ageMicros, enu));
+    _trimPeer(e.t);
+    _peerResidualM =
+        _detrendedResidual(_peerSamples, minimum: config.minResidualPoints);
   }
 
   /// The global answer at [now], or null when it is not available — which is the
   /// normal case indoors and is not an error.
   ///
-  /// Null for any of: the feature switched off, either phone without a recent
-  /// usable fix, or the local frame's rotation not yet determined. The last of
-  /// those is the interesting one: the separation would be perfectly good
-  /// without it, but an arrow drawn against an unknown frame rotation points
-  /// somewhere arbitrary, and a confident arrow pointing at a wall is worse than
-  /// no arrow at all.
+  /// Null for any of: the feature switched off, or either phone without a recent
+  /// usable fix.
+  ///
+  /// **The frame rotation is no longer a precondition.** It used to be, and that
+  /// threw away a good answer to hide a bad one. The rotation decides where the
+  /// vector *points*, not how long it is, so a pair who have been standing still
+  /// — which is exactly when the rotation cannot be fitted, since it is fitted
+  /// from walking — knew their separation perfectly well and were told nothing.
+  /// The result now carries the separation always and the local-frame direction
+  /// only when it has been earned: [vectorLocal] is null in that case, and no
+  /// arrow is drawn from it, which was the original and still-correct concern.
   GlobalRelative? solve(Micros now) {
     if (!config.enabled) return null;
 
@@ -308,19 +477,26 @@ class GlobalLocator {
 
     _refitFrame();
     final rotation = _frameRotationRad;
-    if (rotation == null) return null;
 
     final enu = peerEnu - selfEnu;
     final distance = enu.norm;
 
+    // Each end's error, taken as the worse of what it claimed and what it was
+    // caught doing. See [selfResidualM] for why the claim alone will not do.
+    final selfSigma = _effectiveAccuracy(self.accuracyM, _selfResidualM);
+    final peerSigma = _effectiveAccuracy(peer.accuracyM, _peerResidualM);
+
+    // The separation part. Nothing about the rotation belongs here — see
+    // [GlobalRelative.separationSigmaM].
+    final separationSigma = _separationSigma(selfSigma, peerSigma);
+
     // The rotation's error is a *bearing* error, so what it costs in metres
     // grows with the separation: a 5-degree frame error is 9 cm at a metre and
-    // 9 m at a hundred. Added in quadrature with the two receivers' own claimed
-    // accuracies, which are the position part.
-    final rotationCostM = distance * _frameRotationSigmaRad;
-    final sigma = math.sqrt(self.accuracyM * self.accuracyM +
-        peer.accuracyM * peer.accuracyM +
-        rotationCostM * rotationCostM);
+    // 9 m at a hundred. Added in quadrature on top, for the whole-vector figure.
+    final rotationCostM =
+        rotation == null ? 0.0 : distance * _frameRotationSigmaRad;
+    final sigma = math.sqrt(
+        separationSigma * separationSigma + rotationCostM * rotationCostM);
 
     return GlobalRelative(
       t: now,
@@ -328,14 +504,57 @@ class GlobalLocator {
       // Our frame rotated counter-clockwise by `rotation` lands on true north,
       // so a true-north vector comes back the other way. See [TrackFit] for the
       // sign convention this shares.
-      vectorLocal: enu.rotated(-rotation),
+      vectorLocal: rotation == null ? null : enu.rotated(-rotation),
       sigmaM: sigma,
+      separationSigmaM: separationSigma,
       frameRotationRad: rotation,
-      frameRotationSigmaRad: _frameRotationSigmaRad,
+      frameRotationSigmaRad: rotation == null ? null : _frameRotationSigmaRad,
       selfFixAge: Duration(microseconds: selfAge),
       peerFixAge: Duration(microseconds: peerAge),
-      worstAccuracyM: math.max(self.accuracyM, peer.accuracyM),
+      worstAccuracyM: math.max(selfSigma, peerSigma),
+      selfResidualM: _selfResidualM,
+      peerResidualM: _peerResidualM,
     );
+  }
+
+  /// What one end's error really is: its claim, or its measured wander,
+  /// whichever is worse.
+  ///
+  /// Never the smaller of the two. A receiver whose fixes sit still is not
+  /// thereby accurate — a fix cloud can be tight and biased, and the bias is
+  /// invisible from this phone. The measurement can therefore catch optimism and
+  /// must never be allowed to manufacture confidence.
+  static double _effectiveAccuracy(double claimedM, double? residualM) =>
+      residualM == null ? claimedM : math.max(claimedM, residualM);
+
+  /// The two ends' errors combined into one figure for the separation.
+  ///
+  /// `sqrt(sa^2 + sb^2 - 2*rho*sa*sb)`, which at `rho = 0` is the plain
+  /// quadrature sum this used to be unconditionally. The credit is only taken
+  /// when both ends have been *observed* to be quiet; see
+  /// [GnssConfig.commonModeMaxResidualM] for why an assumed rho would be
+  /// actively harmful indoors, which is where this app spends most of its life.
+  double _separationSigma(double selfSigma, double peerSigma) {
+    final rho = _commonModeRho();
+    final variance = selfSigma * selfSigma +
+        peerSigma * peerSigma -
+        2.0 * rho * selfSigma * peerSigma;
+    // Cannot go negative for rho in [0, 1], but the arithmetic is one config
+    // typo away from it and a NaN sigma would silently win every selection.
+    return math.sqrt(math.max(0.0, variance));
+  }
+
+  /// The common-mode credit currently earned, or zero.
+  double _commonModeRho() {
+    final self = _selfResidualM;
+    final peer = _peerResidualM;
+    // Unmeasured is not the same as good. Without evidence from both ends the
+    // errors are treated as independent, which is the conservative reading and
+    // the behaviour this had before any of it was measured.
+    if (self == null || peer == null) return 0.0;
+    if (self > config.commonModeMaxResidualM) return 0.0;
+    if (peer > config.commonModeMaxResidualM) return 0.0;
+    return config.commonModeRho.clamp(0.0, 1.0);
   }
 
   bool _usable(double accuracyM) =>
@@ -348,6 +567,78 @@ class GlobalLocator {
       drop++;
     }
     if (drop > 0) _frameSamples.removeRange(0, drop);
+  }
+
+  void _trimPeer(Micros now) {
+    final cutoff = now - config.frameWindow.inMicroseconds;
+    var drop = 0;
+    while (drop < _peerSamples.length && _peerSamples[drop].t < cutoff) {
+      drop++;
+    }
+    if (drop > 0) _peerSamples.removeRange(0, drop);
+  }
+
+  /// RMS scatter of [samples] about the constant-velocity line through them,
+  /// metres, or null when there are too few to say.
+  ///
+  /// Ordinary least squares on each axis against time, which is the whole model:
+  /// a position that changes linearly is a phone walking, and only what is left
+  /// over is the receiver. Time is taken relative to the first sample so the
+  /// normal equations are conditioned on seconds rather than on microseconds
+  /// since boot, whose squares overflow the useful precision of a double.
+  static double? _detrendedResidual(List<_PeerSample> samples, {int minimum = 8}) {
+    final n = samples.length;
+    if (n < minimum) return null;
+
+    final t0 = samples.first.t;
+    final ts = [for (final s in samples) (s.t - t0) / 1e6];
+
+    var meanT = 0.0;
+    for (final t in ts) {
+      meanT += t;
+    }
+    meanT /= n;
+
+    var stt = 0.0;
+    for (final t in ts) {
+      final dt = t - meanT;
+      stt += dt * dt;
+    }
+
+    // Every sample at the same instant. No line to fit, and no motion to
+    // remove either, so the plain scatter about the centroid is the answer.
+    final degenerate = stt < 1e-9;
+
+    var meanX = 0.0, meanY = 0.0;
+    for (final s in samples) {
+      meanX += s.enu.x;
+      meanY += s.enu.y;
+    }
+    meanX /= n;
+    meanY /= n;
+
+    var slopeX = 0.0, slopeY = 0.0;
+    if (!degenerate) {
+      var stx = 0.0, sty = 0.0;
+      for (var i = 0; i < n; i++) {
+        final dt = ts[i] - meanT;
+        stx += dt * (samples[i].enu.x - meanX);
+        sty += dt * (samples[i].enu.y - meanY);
+      }
+      slopeX = stx / stt;
+      slopeY = sty / stt;
+    }
+
+    var sumSq = 0.0;
+    for (var i = 0; i < n; i++) {
+      final dt = ts[i] - meanT;
+      final rx = samples[i].enu.x - (meanX + slopeX * dt);
+      final ry = samples[i].enu.y - (meanY + slopeY * dt);
+      sumSq += rx * rx + ry * ry;
+    }
+
+    final rms = math.sqrt(sumSq / n);
+    return rms.isFinite ? rms : null;
   }
 
   /// Re-solves the local-frame rotation, at most once per fix.
@@ -380,6 +671,13 @@ class GlobalLocator {
 
     _frameRotationRad = fit.rotationRad;
     _frameRotationSigmaRad = _rotationSigma(fit, truths);
+
+    // Kept rather than discarded with the rest of the fit: this is the only
+    // measurement of our own receiver's quality the app ever gets, and it is a
+    // by-product of work already being done. See [selfResidualM].
+    if (_frameSamples.length >= config.minResidualPoints && fit.rmsM.isFinite) {
+      _selfResidualM = fit.rmsM;
+    }
   }
 
   /// How well the fitted rotation is determined, radians.

@@ -17,6 +17,14 @@ class FakeBleTransport implements BleTransport {
 
   final List<String> calls = [];
   final List<Uint8List> sent = [];
+
+  /// Raw payloads handed to [startAdvertising], in order.
+  ///
+  /// [calls] records these as hex for readable assertions, which is fine for
+  /// "did it advertise" and useless for "what exactly did it advertise" — and
+  /// the discovery payload carries a random token a test cannot predict, so it
+  /// has to be read back rather than reconstructed.
+  final List<Uint8List> advertised = [];
   String? connectedTo;
 
   /// Makes [send] fail, standing in for a link that has dropped but whose
@@ -35,6 +43,7 @@ class FakeBleTransport implements BleTransport {
   @override
   Future<void> startAdvertising(Uint8List ephemeralId) async {
     calls.add('startAdvertising(${_hex(ephemeralId)})');
+    advertised.add(ephemeralId);
   }
 
   @override

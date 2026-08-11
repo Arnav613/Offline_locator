@@ -57,6 +57,7 @@ dependencies:
   # distinct from a state. Hand-rolling those as AnimationControllers across
   # thirty widgets is how the current screens ended up with none at all.
   flutter_animate: ^4.5.2
+  cryptography: ^2.9.0
 
 dev_dependencies:
   flutter_test:

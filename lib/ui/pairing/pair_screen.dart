@@ -6,6 +6,7 @@ import '../../session/paired_session.dart';
 import '../../session/pairing_payload.dart';
 import '../design/brand_mark.dart';
 import '../design/design.dart';
+import 'nearby_screen.dart';
 import 'scan_screen.dart';
 
 /// Pairing: one phone shows a code, the other reads it.
@@ -21,7 +22,18 @@ class PairScreen extends StatelessWidget {
   /// happens next — in the normal flow, the calibration walk.
   final ValueChanged<PairedSession> onPaired;
 
-  const PairScreen({super.key, required this.onPaired});
+  /// What this phone's owner calls themselves, from [AppSettings.userName].
+  ///
+  /// Passed in rather than typed here. It used to be a text field on the
+  /// show-code screen, which made the user's own name a property of each
+  /// pairing — retyped every time, and lost whenever a pairing ended.
+  final String userName;
+
+  const PairScreen({
+    super.key,
+    required this.onPaired,
+    required this.userName,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -44,10 +56,9 @@ class PairScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: Spacing.xs),
                   Text(
-                    'One of you shows a code and the other scans it. That is '
-                    'the only thing the two phones ever send each other '
-                    'directly — after this they only exchange where they think '
-                    'they are.',
+                    'Both of you open Find nearby, tap each other, and check '
+                    'the same four digits come up on both phones. After that '
+                    'they only ever exchange where they think they are.',
                     style: theme.textTheme.bodyMedium
                         ?.copyWith(color: context.mutedColor),
                   ),
@@ -55,30 +66,26 @@ class PairScreen extends StatelessWidget {
               ),
             ),
             const SectionGap(),
-            // Given equal weight, as two halves of one decision rather than a
-            // primary action and a fallback. Whichever phone you are holding,
-            // exactly one of these is the right answer, and the app has no way
-            // of knowing which — so it must not imply one.
-            Row(
-              children: [
-                Expanded(
-                  child: _Choice(
-                    icon: Icons.qr_code_2,
-                    title: 'Show a code',
-                    subtitle: 'They scan it',
-                    onTap: () => _create(context),
-                  ),
-                ),
-                const SizedBox(width: Spacing.sm),
-                Expanded(
-                  child: _Choice(
-                    icon: Icons.qr_code_scanner,
-                    title: 'Scan theirs',
-                    subtitle: 'They show it',
-                    onTap: () => _join(context),
-                  ),
-                ),
-              ],
+            // One primary way in, not two equal halves. The QR pair used to be
+            // given equal weight because exactly one of them was right for the
+            // phone in your hand and the app could not tell which — that
+            // question no longer exists, because this path is symmetric: both
+            // people do the same thing.
+            FilledButton.icon(
+              onPressed: () => _findNearby(context),
+              style:
+                  FilledButton.styleFrom(minimumSize: const Size.fromHeight(56)),
+              icon: const Icon(Icons.bluetooth_searching),
+              label: const Text('Find nearby'),
+            ),
+            const SizedBox(height: Spacing.md),
+            // Kept, and demoted rather than deleted. Some older Android devices
+            // report `canAdvertise == false` and can never be discovered by
+            // scanning; for a pair including one of those this is not a
+            // fallback, it is the only way to pair at all.
+            _Fallback(
+              onShow: () => _create(context),
+              onScan: () => _join(context),
             ),
             const SectionGap(),
             AppCard(
@@ -91,14 +98,15 @@ class PairScreen extends StatelessWidget {
                   ),
                   SizedBox(height: Spacing.sm),
                   _Note(
-                    icon: Icons.timer_outlined,
-                    text: 'It expires in 12 hours, so a phone lost tomorrow is '
-                        'not carrying a live key.',
+                    icon: Icons.link,
+                    text: 'The pairing lasts until you end it. Ending it wipes '
+                        'the key off both phones.',
                   ),
                   SizedBox(height: Spacing.sm),
                   _Note(
                     icon: Icons.visibility_off,
-                    text: 'Your name is never broadcast. What goes over the '
+                    text: 'Your name is broadcast only while you are on the '
+                        'Find nearby screen. Once paired, what goes over the '
                         'air is a tag that changes as you walk.',
                   ),
                 ],
@@ -110,9 +118,25 @@ class PairScreen extends StatelessWidget {
     );
   }
 
+  Future<void> _findNearby(BuildContext context) async {
+    final session = await Navigator.of(context).push<PairedSession>(
+      MaterialPageRoute(
+        builder: (_) => NearbyScreen(
+          userName: userName,
+          // Popped with the session rather than calling `onPaired` from inside
+          // the screen: the route has to come off the stack either way, and
+          // routing the result through the pop keeps one exit path instead of
+          // two that have to agree.
+          onPaired: (s) => Navigator.of(context).pop(s),
+        ),
+      ),
+    );
+    if (session != null) onPaired(session);
+  }
+
   Future<void> _create(BuildContext context) async {
     final session = await Navigator.of(context).push<PairedSession>(
-      MaterialPageRoute(builder: (_) => const _ShowCodeScreen()),
+      MaterialPageRoute(builder: (_) => _ShowCodeScreen(userName: userName)),
     );
     if (session != null) onPaired(session);
   }
@@ -184,7 +208,9 @@ class _Choice extends StatelessWidget {
 
 /// Generates a key and puts it on screen as a QR code.
 class _ShowCodeScreen extends StatefulWidget {
-  const _ShowCodeScreen();
+  final String userName;
+
+  const _ShowCodeScreen({required this.userName});
 
   @override
   State<_ShowCodeScreen> createState() => _ShowCodeScreenState();
@@ -199,12 +225,10 @@ class _ShowCodeScreenState extends State<_ShowCodeScreen> {
   /// with nothing anywhere saying why.
   late final SessionKey _key = SessionKey.generate();
 
-  final TextEditingController _myName = TextEditingController();
   final TextEditingController _theirName = TextEditingController();
 
   @override
   void dispose() {
-    _myName.dispose();
     _theirName.dispose();
     super.dispose();
   }
@@ -212,8 +236,7 @@ class _ShowCodeScreenState extends State<_ShowCodeScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final payload =
-        PairingPayload(key: _key, name: _myName.text.trim()).encode();
+    final payload = PairingPayload(key: _key, name: widget.userName).encode();
 
     return Scaffold(
       appBar: AppBar(title: const Text('Show this to your friend')),
@@ -247,23 +270,18 @@ class _ShowCodeScreenState extends State<_ShowCodeScreen> {
             AppCard(
               child: Column(
                 children: [
-                  TextField(
-                    controller: _myName,
-                    textCapitalization: TextCapitalization.words,
-                    decoration: const InputDecoration(
-                      labelText: 'Your name',
-                      helperText:
-                          'Shown on their phone. Goes into the code above.',
-                    ),
-                    onChanged: (_) => setState(() {}),
-                  ),
-                  const SizedBox(height: Spacing.md),
+                  // Only one field now. Your own name lives in Settings and
+                  // travels in the code above; theirs arrives over the link
+                  // once you are connected, so this is a manual override for
+                  // the case where it has not come through yet rather than
+                  // something anyone has to fill in.
                   TextField(
                     controller: _theirName,
                     textCapitalization: TextCapitalization.words,
                     decoration: const InputDecoration(
-                      labelText: 'Their name',
-                      helperText: 'Shown on this phone. Never sent anywhere.',
+                      labelText: 'Their name (optional)',
+                      helperText:
+                          'Left blank, their phone tells you once connected.',
                     ),
                   ),
                 ],
@@ -350,6 +368,54 @@ class _CodeCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// The QR pair, folded away behind a disclosure.
+///
+/// Present but not offered. Almost nobody should need these now, and the ones
+/// who do — a pair including a phone that cannot advertise — need them badly,
+/// so they must stay reachable without a reinstall.
+class _Fallback extends StatelessWidget {
+  final VoidCallback onShow;
+  final VoidCallback onScan;
+
+  const _Fallback({required this.onShow, required this.onScan});
+
+  @override
+  Widget build(BuildContext context) => ExpansionTile(
+        tilePadding: const EdgeInsets.symmetric(horizontal: Spacing.sm),
+        title: const Text('Cannot find each other?'),
+        subtitle: Text(
+          'Pair with a QR code instead',
+          style: Theme.of(context)
+              .textTheme
+              .bodySmall
+              ?.copyWith(color: context.mutedColor),
+        ),
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: _Choice(
+                  icon: Icons.qr_code_2,
+                  title: 'Show a code',
+                  subtitle: 'They scan it',
+                  onTap: onShow,
+                ),
+              ),
+              const SizedBox(width: Spacing.sm),
+              Expanded(
+                child: _Choice(
+                  icon: Icons.qr_code_scanner,
+                  title: 'Scan theirs',
+                  subtitle: 'They show it',
+                  onTap: onScan,
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
 }
 
 class _Note extends StatelessWidget {

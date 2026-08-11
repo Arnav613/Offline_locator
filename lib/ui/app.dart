@@ -236,9 +236,13 @@ class _FlowState extends State<_Flow> {
           body: Center(child: CircularProgressIndicator()),
         ),
       _Stage.onboarding => OnboardingScreen(
+          userName: widget.settings.userName,
+          onName: (name) =>
+              widget.onSettingsChanged(widget.settings.copyWith(userName: name)),
           onDone: () => setState(() => _stage = _Stage.pairing),
         ),
-      _Stage.pairing => PairScreen(onPaired: _onPaired),
+      _Stage.pairing =>
+        PairScreen(onPaired: _onPaired, userName: widget.settings.userName),
       _Stage.calibrating => CalibrationScreen(
           session: _session!,
           onDone: _onCalibrated,
@@ -258,6 +262,9 @@ class _FlowState extends State<_Flow> {
           settings: widget.settings,
           onChanged: widget.onSettingsChanged,
           session: _session,
+          // Same destination the back gesture takes, wired explicitly because
+          // iOS has no back gesture to offer here — a stage is not a route.
+          onBack: () => setState(() => _stage = _Stage.home),
         ),
       _Stage.radar => RadarScreen(
           session: _session!,

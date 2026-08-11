@@ -214,20 +214,45 @@ class PairedSession {
   /// The shared secret. Never transmitted after pairing, never logged.
   final SessionKey key;
 
-  /// What to call the other person on screen. Cosmetic, and never sent over the
-  /// air: naming the peer in an advertisement would undo the whole point of the
-  /// rotating ephemeral ID.
+  /// What to call the other person on screen.
+  ///
+  /// ## What is and is not broadcast
+  ///
+  /// This used to be typed in by hand at pairing and stated here as "never sent
+  /// over the air". Half of that reasoning still holds and the half that does
+  /// not is worth being precise about, because the difference is the whole
+  /// privacy argument.
+  ///
+  /// What must never carry a name is the **advertisement**. That is shouted
+  /// continuously to every radio in the room, by a phone nobody has agreed to
+  /// talk to yet, and putting an identity in it would undo the entire point of
+  /// the rotating ephemeral ID — see [EphemeralId]. That rule is unchanged.
+  ///
+  /// What now does carry a name is a control frame sent *inside an established
+  /// connection*, to a peer that has already authenticated against the shared
+  /// key. Nobody learns anything from it they could not learn by being the
+  /// friend. It is not encrypted — the GATT link is plaintext — so someone
+  /// sniffing this specific connection reads the name; that is a real cost, and
+  /// it buys not making two people type each other's names in every time they
+  /// pair.
   final String peerName;
 
   final DateTime pairedAt;
 
-  /// How long the pairing stays valid.
+  /// How long the pairing stays valid, or **null to never expire**.
   ///
-  /// Twelve hours covers a night out with room either side, and is short enough
-  /// that a phone lost or lent the next day is not carrying a live key. It is
-  /// not a security boundary — it is the difference between a key that expires
-  /// on its own and one that lives until someone remembers to delete it.
-  final Duration lifetime;
+  /// It was twelve hours, on the reasoning that a night out has a natural end
+  /// and a phone lost the next day should not still be carrying a live key.
+  /// That is a good argument against a *forgotten* pairing and a bad one against
+  /// a remembered friend: the same two people pair again next week, and the
+  /// expiry meant re-doing the whole handshake and re-typing both names to get
+  /// back exactly where they were.
+  ///
+  /// Null is now the default, so a pairing lasts until someone ends it. The
+  /// deletion path is the one that matters instead, which is why
+  /// [SessionStore.clear] overwrites the file before unlinking it — a key with
+  /// no expiry makes that scrub more important, not less.
+  final Duration? lifetime;
 
   /// This phone's own step-length calibration, if a walk has solved one.
   final StepCalibration? calibration;
@@ -235,24 +260,35 @@ class PairedSession {
   /// What these two radios do at arm's length, learned from confirmed meetups.
   final BleRangeCalibration? bleCalibration;
 
-  static const Duration defaultLifetime = Duration(hours: 12);
-
   const PairedSession({
     required this.key,
     required this.pairedAt,
     this.peerName = 'your friend',
-    this.lifetime = defaultLifetime,
+    this.lifetime,
     this.calibration,
     this.bleCalibration,
   });
 
-  DateTime get expiresAt => pairedAt.add(lifetime);
+  /// When this stops being valid, or null when it never does.
+  DateTime? get expiresAt {
+    final l = lifetime;
+    return l == null ? null : pairedAt.add(l);
+  }
 
-  bool isExpired({DateTime? now}) =>
-      !(now ?? DateTime.now()).isBefore(expiresAt);
+  bool isExpired({DateTime? now}) {
+    final at = expiresAt;
+    return at != null && !(now ?? DateTime.now()).isBefore(at);
+  }
 
-  Duration remaining({DateTime? now}) {
-    final left = expiresAt.difference(now ?? DateTime.now());
+  /// Time left, or null when the pairing has no end to count down to.
+  ///
+  /// Null rather than [Duration] of some enormous length, so a caller drawing a
+  /// countdown has to decide what to render instead of quietly showing one that
+  /// never moves.
+  Duration? remaining({DateTime? now}) {
+    final at = expiresAt;
+    if (at == null) return null;
+    final left = at.difference(now ?? DateTime.now());
     return left.isNegative ? Duration.zero : left;
   }
 
@@ -301,6 +337,7 @@ class PairedSession {
   PairedSession copyWith({
     String? peerName,
     Duration? lifetime,
+    bool clearLifetime = false,
     StepCalibration? calibration,
     BleRangeCalibration? bleCalibration,
   }) =>
@@ -308,7 +345,7 @@ class PairedSession {
         key: key,
         pairedAt: pairedAt,
         peerName: peerName ?? this.peerName,
-        lifetime: lifetime ?? this.lifetime,
+        lifetime: clearLifetime ? null : (lifetime ?? this.lifetime),
         calibration: calibration ?? this.calibration,
         bleCalibration: bleCalibration ?? this.bleCalibration,
       );
@@ -318,7 +355,10 @@ class PairedSession {
         'key': key.toBase64(),
         'peerName': peerName,
         'pairedAtMs': pairedAt.millisecondsSinceEpoch,
-        'lifetimeMs': lifetime.inMilliseconds,
+        // Omitted entirely when there is none, rather than written as a
+        // sentinel. A reader that does not find the key gets null from the
+        // cast, which is the same answer by a shorter route.
+        if (lifetime != null) 'lifetimeMs': lifetime!.inMilliseconds,
         if (calibration != null) 'calibration': calibration!.toJson(),
         if (bleCalibration != null) 'bleCalibration': bleCalibration!.toJson(),
       };
@@ -327,7 +367,11 @@ class PairedSession {
         key: SessionKey.fromBase64(j['key'] as String),
         peerName: j['peerName'] as String? ?? 'your friend',
         pairedAt: DateTime.fromMillisecondsSinceEpoch(j['pairedAtMs'] as int),
-        lifetime: Duration(milliseconds: j['lifetimeMs'] as int),
+        // A file written before pairings became permanent carries a twelve-hour
+        // lifetime. Honouring it would delete, on first launch after the update,
+        // exactly the pairings this change exists to keep — so the stored value
+        // is deliberately ignored and every session read back is permanent.
+        lifetime: null,
         calibration: j['calibration'] == null
             ? null
             : StepCalibration.fromJson(
@@ -344,8 +388,8 @@ class PairedSession {
   /// Redacted on purpose. A session key that reaches a log line is a session key
   /// that has left the device.
   @override
-  String toString() => 'PairedSession($peerName, expires $expiresAt, '
-      'calibrated: $isCalibrated)';
+  String toString() => 'PairedSession($peerName, '
+      'expires ${expiresAt ?? 'never'}, calibrated: $isCalibrated)';
 }
 
 /// Where the pairing lives between launches.

@@ -20,7 +20,7 @@ void main() {
 
   PairedSession session({
     DateTime? pairedAt,
-    Duration lifetime = PairedSession.defaultLifetime,
+    Duration? lifetime,
     StepCalibration? calibration,
     BleRangeCalibration? bleCalibration,
   }) =>
@@ -71,14 +71,49 @@ void main() {
     });
 
     test('expires after its lifetime, on the wall clock', () {
-      final s = session(pairedAt: DateTime(2026, 8, 2, 21));
+      final s = session(
+          pairedAt: DateTime(2026, 8, 2, 21),
+          lifetime: const Duration(hours: 12));
       expect(s.isExpired(now: DateTime(2026, 8, 3, 8)), isFalse);
       expect(s.isExpired(now: DateTime(2026, 8, 3, 9, 1)), isTrue);
     });
 
     test('remaining never goes negative', () {
-      final s = session(pairedAt: DateTime(2026, 8, 2, 21));
+      final s = session(
+          pairedAt: DateTime(2026, 8, 2, 21),
+          lifetime: const Duration(hours: 12));
       expect(s.remaining(now: DateTime(2026, 8, 4)), Duration.zero);
+    });
+
+    test('a pairing with no lifetime outlives any clock you ask it about', () {
+      // The default now. A friend is remembered until someone ends the pairing,
+      // rather than until the night is over.
+      final s = session(pairedAt: DateTime(2026, 8, 2, 21));
+      expect(s.lifetime, isNull);
+      expect(s.expiresAt, isNull);
+      expect(s.isExpired(now: DateTime(2030, 1, 1)), isFalse);
+      expect(s.remaining(now: DateTime(2030, 1, 1)), isNull,
+          reason: 'null so a countdown has to decide what to draw instead');
+    });
+
+    test('a stored twelve-hour lifetime is not honoured on the way back in', () {
+      // Every session file written before pairings became permanent carries
+      // one. Reading it faithfully would delete, on the first launch after the
+      // update, exactly the pairings this change exists to preserve.
+      final legacy = session(
+        pairedAt: DateTime(2026, 8, 2, 21),
+        lifetime: const Duration(hours: 12),
+      ).toJson();
+      expect(legacy['lifetimeMs'], const Duration(hours: 12).inMilliseconds);
+
+      final restored = PairedSession.fromJson(legacy);
+      expect(restored.lifetime, isNull);
+      expect(restored.isExpired(now: DateTime(2030, 1, 1)), isFalse);
+    });
+
+    test('a permanent pairing writes no lifetime at all', () {
+      expect(session().toJson().containsKey('lifetimeMs'), isFalse,
+          reason: 'absent reads back as null without a sentinel to interpret');
     });
 
     test('never puts the key in toString', () {
@@ -170,16 +205,23 @@ void main() {
       expect(loaded.peerName, 'Arnav');
     });
 
-    test('deletes an expired session rather than returning it', () async {
+    test('keeps a pairing however long ago it was made', () async {
+      // This used to assert the opposite, and the change is the point: a
+      // pairing is a friend rather than a night, so the only thing that ends it
+      // is someone ending it. The expiry machinery is still here and still
+      // correct — see the isExpired tests above — it simply has nothing to act
+      // on, because a session read back from disk never carries a lifetime.
       await store.save(session(pairedAt: DateTime(2026, 8, 2, 21)));
 
-      final loaded = await store.load(now: DateTime(2026, 8, 4));
+      final loaded = await store.load(now: DateTime(2030, 1, 1));
 
-      expect(loaded, isNull);
-      // Gone from disk, not merely filtered out of the answer: expiry has to
-      // happen even on a launch where nothing else asks.
-      expect(File('${temp.path}${Platform.pathSeparator}${SessionStore.fileName}')
-          .existsSync(), isFalse);
+      expect(loaded, isNotNull);
+      expect(loaded!.peerName, 'Arnav');
+      expect(
+          File('${temp.path}${Platform.pathSeparator}${SessionStore.fileName}')
+              .existsSync(),
+          isTrue,
+          reason: 'nothing has asked for this pairing to be forgotten');
     });
 
     test('discards a corrupt file instead of failing forever', () async {

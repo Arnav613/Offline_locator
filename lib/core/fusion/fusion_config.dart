@@ -104,6 +104,63 @@ class FusionConfig {
   /// range it has no internal consistency check.
   final double uwbAzimuthSigmaRad;
 
+  /// One-sigma on a UWB range taken while the radio would not give a direction,
+  /// metres.
+  ///
+  /// A null azimuth is the platform saying it could not resolve the geometry —
+  /// on iOS `NINearbyObject.direction` goes nil, on Android `position.azimuth`
+  /// does. In normal use the commonest cause is the phone being in a pocket,
+  /// and a body absorbs 10-30 dB at UWB frequencies: the direct path drops below
+  /// the detection threshold and the receiver times a reflection instead. The
+  /// distance that comes back is therefore not noisy, it is **biased long**, by
+  /// however much further the bounce travelled.
+  ///
+  /// So the null is not merely a missing bearing. It is the one free indicator
+  /// the radio gives that its distance stopped being a line-of-sight
+  /// measurement, and charging [uwbRangeSigmaM] to a reading like that is how a
+  /// pocketed phone silently outranks a GNSS fix that was right.
+  ///
+  /// STILL A GUESS at 5 m. The mechanism is not a guess; the magnitude is,
+  /// because it depends on the room's reflectors. Chosen to sit comfortably
+  /// above a typical two-receiver GNSS separation error so that a blocked UWB
+  /// reading competes rather than dominates.
+  final double uwbBlockedRangeSigmaM;
+
+  /// Separation within which a healthy UWB range outranks the global solution,
+  /// metres.
+  ///
+  /// GNSS is preferred over UWB in general, because it does not care how the
+  /// phone is carried and its error does not grow. The exception is the last
+  /// few metres with the phone out and pointed: that is the endgame of actually
+  /// finding someone in a crowd, it is where a 10 m fix stops being useful at
+  /// all, and it is exactly where UWB is at its best.
+  ///
+  /// "Healthy" means the radio resolved a direction — see
+  /// [uwbBlockedRangeSigmaM] for why that is the honest test of whether the
+  /// path is clear — so this distance is a second condition on top of it, not
+  /// an alternative to it.
+  ///
+  /// STILL A GUESS at 15 m. Raising it moves the design back toward UWB-first;
+  /// beyond this range a clean in-hand fix is still genuinely more precise than
+  /// GNSS and is deliberately not used, which is the cost of preferring the
+  /// source that cannot quietly fail.
+  final double uwbTrustDistanceM;
+
+  /// Slack on the one-sided gate in [RelativeEkf.updateUwbRange], metres.
+  ///
+  /// The same argument as [bleInnovationToleranceM], for the same physical
+  /// reason: an obstructed path can only ever make the measured distance
+  /// *longer*, whether the obstruction attenuates a BLE carrier or delays a UWB
+  /// pulse. A reading claiming the peer is further than believed therefore
+  /// carries almost no information, while one claiming nearer is hard to fake.
+  ///
+  /// UWB did not have this guard while it was treated as ground truth. It needs
+  /// one now for a reason that only appears once sources are compared by sigma:
+  /// an honest sigma stops a blocked reading from *winning* the selection, but
+  /// nothing stops it being fed to the filter, and a long run of long-biased
+  /// readings will still walk the estimate apart.
+  final double uwbInnovationToleranceM;
+
   /// Below this separation a bearing measurement is dropped, metres.
   ///
   /// The bearing Jacobian goes as 1/distance, so at half a metre a tenth of a
@@ -184,6 +241,9 @@ class FusionConfig {
     this.frameDriftRadPerRootSec = 0.01,
     this.uwbRangeSigmaM = 0.3,
     this.uwbAzimuthSigmaRad = 0.20,
+    this.uwbBlockedRangeSigmaM = 5.0,
+    this.uwbTrustDistanceM = 15.0,
+    this.uwbInnovationToleranceM = 1.0,
     this.minBearingDistanceM = 1.0,
     this.peerHopMaxSeconds = 10.0,
     this.minPeerHopSigmaM = 0.1,

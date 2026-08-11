@@ -638,9 +638,16 @@ class _RelativeCard extends StatelessWidget {
           rows: [
             (
               'vector to peer',
-              d == null
-                  ? 'not anchored — no rendezvous yet'
-                  : '${d.toStringAsFixed(1)} m  at ${_deg(state.bearingRad!)}'
+              switch ((d, state.bearingRad)) {
+                (null, _) => 'not anchored — no rendezvous yet',
+                // Reachable now that the two halves are chosen separately: a
+                // GNSS pair standing still knows the distance and cannot say
+                // which way, because the frame rotation is fitted from walking.
+                (final r?, null) =>
+                  '${r.toStringAsFixed(1)} m  · no direction',
+                (final r?, final b?) =>
+                  '${r.toStringAsFixed(1)} m  at ${_deg(b)}',
+              }
             ),
             (
               'uncertainty',
@@ -654,16 +661,28 @@ class _RelativeCard extends StatelessWidget {
               '${_deg(state.frameOffsetRad)}'
                   '  ±${_deg(state.frameOffsetSigmaRad)}'
             ),
-            // The two solutions, side by side. Which one is on screen is the
-            // tier; what the other one says at the same moment is the only free
-            // measurement of drift there is.
+            // Named per quantity, because they no longer have to agree. The
+            // commonest interesting case is a radio distance beside a satellite
+            // or step-counted bearing, and a single "source" line could not say
+            // that at all.
             (
-              'source',
+              'distance from',
+              state.rangeSource?.name ?? '—',
+            ),
+            (
+              'direction from',
+              state.bearingSource == null
+                  ? '—'
+                  : '${state.bearingSource!.name}'
+                      '  ±${_deg(state.relativeBearingSigmaRad)}',
+            ),
+            (
+              'gnss',
               global == null
-                  ? 'dead reckoning  (peer fixes ${stats.peerGpsFixes})'
-                  : 'GNSS  · fix ±${global.worstAccuracyM.toStringAsFixed(0)} m'
-                      '  · north ${_deg(global.frameRotationRad)}'
-                      ' ±${_deg(global.frameRotationSigmaRad)}'
+                  ? 'no fix pair  (peer fixes ${stats.peerGpsFixes})'
+                  : 'fix ±${global.worstAccuracyM.toStringAsFixed(0)} m'
+                      '  · sep ±${global.separationSigmaM.toStringAsFixed(0)} m'
+                      '  · north ${global.frameRotationRad == null ? 'unsolved' : '${_deg(global.frameRotationRad!)} ±${_deg(global.frameRotationSigmaRad!)}'}'
             ),
             if (global != null)
               (

@@ -74,7 +74,89 @@ enum ControlFrameType {
   /// packet's rate — a fix arrives at 1 Hz and matters for as long as it is
   /// fresh, where the dead-reckoned position is sent twice a second because it
   /// is the input to a filter.
-  gnssFix(3);
+  gnssFix(3),
+
+  /// One signal-strength reading, measured by the central and handed to the
+  /// peripheral. One byte, signed dBm. See [RssiReportFrame].
+  ///
+  /// ## Why this has to exist
+  ///
+  /// Only the central can measure RSSI on a connected link. That is not a
+  /// shortcut in this app but the shape of both platform APIs:
+  /// `CBPeripheral.readRSSI` needs a `CBPeripheral`, which the peripheral-role
+  /// device does not have, and `BluetoothGatt.readRemoteRssi` needs a `gatt`,
+  /// likewise. `CBPeripheralManager` offers no equivalent at all — there is no
+  /// native call to add.
+  ///
+  /// So without this frame the peripheral-role phone reads no signal strength
+  /// whatsoever, and everything downstream of it silently does nothing: no BLE
+  /// distance, and no automatic "you have found each other", because
+  /// `RendezvousDetector` is handed a null RSSI forever. Half the pair had a
+  /// feature the other half did not, decided by a role election neither user
+  /// can see.
+  ///
+  /// ## Why relaying is sound rather than a bodge
+  ///
+  /// Path loss is reciprocal: the attenuation between two antennas is the same
+  /// in both directions, so the peer's reading describes our channel as well as
+  /// theirs. What does not transfer is the transmit power and the antenna gain,
+  /// which differ between handsets — so the relayed number carries a few dB of
+  /// offset the local one would not.
+  ///
+  /// That is tolerable precisely because of what this number is used for. RSSI
+  /// is trusted for exactly one question, "are we practically touching", and at
+  /// arm's length the received strength is tens of dB above the threshold. A
+  /// systematic offset of a few dB does not move that verdict. It would matter
+  /// if RSSI were being read as a distance at range, which is the one thing
+  /// this app already refuses to do.
+  rssiReport(4),
+
+  /// What the sender's owner is called, as UTF-8. See [PeerNameFrame].
+  ///
+  /// ## Why a name is on the wire at all now
+  ///
+  /// It was not, and the old comment on `PairedSession.peerName` said flatly
+  /// that it never would be. The reasoning behind that is still right about the
+  /// thing it was about — an *advertisement* must never carry an identity, or
+  /// the rotating ephemeral ID is pointless — and it was being applied to a
+  /// case it does not cover.
+  ///
+  /// This travels inside an established connection to a peer that has already
+  /// authenticated against the shared key. There is no one on the other end who
+  /// could learn a name here without already being the friend. What it costs is
+  /// that the GATT link is plaintext, so someone sniffing this specific
+  /// connection reads it; what it buys is that two people stop typing each
+  /// other's names in by hand at every pairing, and a name typed once follows
+  /// the person who owns it.
+  ///
+  /// ## Why it is sent on connect rather than carried in the state packet
+  ///
+  /// The state packet is 16 bytes precisely so it survives a failed MTU
+  /// negotiation, and it goes out twice a second forever. A name changes about
+  /// once in the life of an install. Putting it there would spend the packet's
+  /// entire budget re-sending a constant.
+  peerName(5),
+
+  /// One side's X25519 public key, 32 bytes. See [PairHandshake].
+  ///
+  /// Sent by **both** phones as soon as the link is ready, without waiting to
+  /// be asked. A request/response shape would need one of them to be the
+  /// initiator, and the two ends of a pairing connection genuinely have no
+  /// reason to differ — whoever tapped a name in the list is the central, but
+  /// that is a fact about the radio, not about the key agreement.
+  ///
+  /// Thirty-two bytes is two fragments at the MTU floor, well inside the
+  /// sixteen the 4-bit index allows.
+  pairHello(6),
+
+  /// "The code on my screen matches." Carries no payload — like [align], the
+  /// message is the event.
+  ///
+  /// Both sides must send one before the pairing is kept. A single-sided
+  /// confirmation would let the phone that never looked at its screen adopt a
+  /// key agreed with an impostor, which is the entire thing the code exists to
+  /// prevent.
+  pairConfirm(7);
 
   const ControlFrameType(this.wireValue);
   final int wireValue;
