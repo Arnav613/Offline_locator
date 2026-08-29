@@ -22,6 +22,14 @@ class PairScreen extends StatelessWidget {
   /// happens next — in the normal flow, the calibration walk.
   final ValueChanged<PairedSession> onPaired;
 
+  /// Opens settings.
+  ///
+  /// Present because this screen is the whole app for anyone who has not paired
+  /// yet. Without it there is no way to reach settings on a fresh install —
+  /// which is where the name that this screen broadcasts is set, so the one
+  /// thing you might want to fix before pairing was behind the pairing.
+  final VoidCallback? onOpenSettings;
+
   /// What this phone's owner calls themselves, from [AppSettings.userName].
   ///
   /// Passed in rather than typed here. It used to be a text field on the
@@ -33,13 +41,25 @@ class PairScreen extends StatelessWidget {
     super.key,
     required this.onPaired,
     required this.userName,
+    this.onOpenSettings,
   });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(title: const Text('Pair with your friend')),
+      appBar: AppBar(
+        title: const Text('Pair with your friend'),
+        actions: [
+          if (onOpenSettings != null)
+            IconButton(
+              onPressed: onOpenSettings,
+              icon: const Icon(Icons.settings_outlined),
+              tooltip: 'Settings',
+            ),
+          const SizedBox(width: Spacing.xxs),
+        ],
+      ),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.fromLTRB(
@@ -51,14 +71,13 @@ class PairScreen extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'Do this outside, before you go in.',
+                    'Do this before you go in.',
                     style: theme.textTheme.headlineSmall,
                   ),
                   const SizedBox(height: Spacing.xs),
                   Text(
-                    'Both of you open Find nearby, tap each other, and check '
-                    'the same four digits come up on both phones. After that '
-                    'they only ever exchange where they think they are.',
+                    'You both tap Find nearby, then check the same digits come '
+                    'up on both phones.',
                     style: theme.textTheme.bodyMedium
                         ?.copyWith(color: context.mutedColor),
                   ),
@@ -87,31 +106,6 @@ class PairScreen extends StatelessWidget {
               onShow: () => _create(context),
               onScan: () => _join(context),
             ),
-            const SectionGap(),
-            AppCard(
-              child: Column(
-                children: const [
-                  _Note(
-                    icon: Icons.wifi_off,
-                    text: 'No internet, no account, no server. The pairing '
-                        'lives on these two phones only.',
-                  ),
-                  SizedBox(height: Spacing.sm),
-                  _Note(
-                    icon: Icons.link,
-                    text: 'The pairing lasts until you end it. Ending it wipes '
-                        'the key off both phones.',
-                  ),
-                  SizedBox(height: Spacing.sm),
-                  _Note(
-                    icon: Icons.visibility_off,
-                    text: 'Your name is broadcast only while you are on the '
-                        'Find nearby screen. Once paired, what goes over the '
-                        'air is a tag that changes as you walk.',
-                  ),
-                ],
-              ),
-            ),
           ],
         ),
       ),
@@ -123,6 +117,7 @@ class PairScreen extends StatelessWidget {
       MaterialPageRoute(
         builder: (_) => NearbyScreen(
           userName: userName,
+          onOpenSettings: onOpenSettings,
           // Popped with the session rather than calling `onPaired` from inside
           // the screen: the route has to come off the stack either way, and
           // routing the result through the pop keeps one exit path instead of
@@ -268,23 +263,16 @@ class _ShowCodeScreenState extends State<_ShowCodeScreen> {
             ),
             const SectionGap(),
             AppCard(
-              child: Column(
-                children: [
-                  // Only one field now. Your own name lives in Settings and
-                  // travels in the code above; theirs arrives over the link
-                  // once you are connected, so this is a manual override for
-                  // the case where it has not come through yet rather than
-                  // something anyone has to fill in.
-                  TextField(
-                    controller: _theirName,
-                    textCapitalization: TextCapitalization.words,
-                    decoration: const InputDecoration(
-                      labelText: 'Their name (optional)',
-                      helperText:
-                          'Left blank, their phone tells you once connected.',
-                    ),
-                  ),
-                ],
+              // Your own name lives in Settings and travels in the code above;
+              // theirs arrives over the link once you are connected. This is a
+              // manual override for the case where it has not, not something
+              // anyone has to fill in.
+              child: TextField(
+                controller: _theirName,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(
+                  labelText: 'Their name (optional)',
+                ),
               ),
             ),
             const SizedBox(height: Spacing.lg),
@@ -293,14 +281,6 @@ class _ShowCodeScreenState extends State<_ShowCodeScreen> {
               style:
                   FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
               child: const Text('They have scanned it'),
-            ),
-            const SizedBox(height: Spacing.sm),
-            Text(
-              'Your phone cannot tell when the code has been read — nothing is '
-              'sent back. Tap once they say they have it.',
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodySmall
-                  ?.copyWith(color: context.mutedColor),
             ),
           ],
         ),
@@ -416,30 +396,4 @@ class _Fallback extends StatelessWidget {
           ),
         ],
       );
-}
-
-class _Note extends StatelessWidget {
-  final IconData icon;
-  final String text;
-
-  const _Note({required this.icon, required this.text});
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Icon(icon, size: 18, color: context.mutedColor),
-        const SizedBox(width: Spacing.sm),
-        Expanded(
-          child: Text(
-            text,
-            style: theme.textTheme.bodySmall
-                ?.copyWith(color: context.mutedColor),
-          ),
-        ),
-      ],
-    );
-  }
 }

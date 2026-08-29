@@ -121,6 +121,14 @@ class _FlowState extends State<_Flow> {
   /// screen the user is not looking at is worse than the stale entry.
   PairedSession? _active;
 
+  /// Where leaving settings goes back to.
+  ///
+  /// Settings is reachable from the hub and from the pairing screen, and those
+  /// are different places. Sending everyone to the hub would strand the case
+  /// this exists for: a fresh install has no friends, so the hub has nothing to
+  /// show and would be a screen with no way off it.
+  _Stage _settingsFrom = _Stage.home;
+
   @override
   void initState() {
     super.initState();
@@ -216,6 +224,26 @@ class _FlowState extends State<_Flow> {
     });
   }
 
+  void _openSettings({required _Stage from}) {
+    setState(() {
+      _settingsFrom = from;
+      _stage = _Stage.settings;
+    });
+  }
+
+  /// Leaves settings for wherever it was opened from.
+  ///
+  /// Re-checks the peer list rather than trusting [_settingsFrom], because
+  /// settings is the one screen that can empty it: forgetting your last friend
+  /// while standing on it would otherwise send you back to a hub with nobody on
+  /// it, and `HomeScreen` is written on the promise that it always has at least
+  /// one.
+  void _leaveSettings() {
+    setState(() {
+      _stage = _peers.isEmpty ? _Stage.pairing : _settingsFrom;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     // Back gestures move through the stage machine rather than popping routes,
@@ -227,8 +255,9 @@ class _FlowState extends State<_Flow> {
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         switch (_stage) {
-          case _Stage.radar:
           case _Stage.settings:
+            _leaveSettings();
+          case _Stage.radar:
             setState(() => _stage = _Stage.home);
           // Pairing is reachable from the hub now that a phone can add a second
           // friend, so backing out of it has somewhere to go — unless it was
@@ -254,8 +283,11 @@ class _FlowState extends State<_Flow> {
               widget.onSettingsChanged(widget.settings.copyWith(userName: name)),
           onDone: () => setState(() => _stage = _Stage.pairing),
         ),
-      _Stage.pairing =>
-        PairScreen(onPaired: _onPaired, userName: widget.settings.userName),
+      _Stage.pairing => PairScreen(
+          onPaired: _onPaired,
+          userName: widget.settings.userName,
+          onOpenSettings: () => _openSettings(from: _Stage.pairing),
+        ),
       _Stage.home => HomeScreen(
           peers: _peers,
           active: _active,
@@ -266,7 +298,7 @@ class _FlowState extends State<_Flow> {
             _stage = _Stage.radar;
           }),
           onAddFriend: () => setState(() => _stage = _Stage.pairing),
-          onOpenSettings: () => setState(() => _stage = _Stage.settings),
+          onOpenSettings: () => _openSettings(from: _Stage.home),
         ),
       _Stage.settings => SettingsScreen(
           settings: widget.settings,
@@ -277,7 +309,7 @@ class _FlowState extends State<_Flow> {
           onAddFriend: () => setState(() => _stage = _Stage.pairing),
           // Same destination the back gesture takes, wired explicitly because
           // iOS has no back gesture to offer here — a stage is not a route.
-          onBack: () => setState(() => _stage = _Stage.home),
+          onBack: _leaveSettings,
         ),
       // The `!` is the invariant this whole enum exists to hold: every path into
       // [_Stage.radar] sets `_active` in the same `setState`.

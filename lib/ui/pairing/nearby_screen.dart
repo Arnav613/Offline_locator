@@ -32,10 +32,21 @@ class NearbyScreen extends StatefulWidget {
   /// Called with the finished pairing. The caller decides what to do with it.
   final ValueChanged<PairedSession> onPaired;
 
+  /// Opens settings, after leaving this screen.
+  ///
+  /// Settings is a stage rather than a route (see the machine in `ui/app.dart`)
+  /// and this is a route pushed on top of one, so it cannot simply be shown
+  /// over the list. Popping first is the right behaviour anyway: leaving this
+  /// screen stops the scan and the advertisement, and a phone quietly
+  /// broadcasting its name from behind a settings screen is exactly what the
+  /// pairing screen promises it does not do.
+  final VoidCallback? onOpenSettings;
+
   const NearbyScreen({
     super.key,
     required this.userName,
     required this.onPaired,
+    this.onOpenSettings,
   });
 
   @override
@@ -112,6 +123,18 @@ class _NearbyScreenState extends State<NearbyScreen> {
             icon: Icon(Icons.adaptive.arrow_back),
             tooltip: 'Back',
           ),
+          actions: [
+            if (widget.onOpenSettings case final open?)
+              IconButton(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  open();
+                },
+                icon: const Icon(Icons.settings_outlined),
+                tooltip: 'Settings',
+              ),
+            const SizedBox(width: Spacing.xxs),
+          ],
         ),
         body: SafeArea(child: _body(context)),
       );

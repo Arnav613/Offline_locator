@@ -461,7 +461,6 @@ class _NameFieldState extends State<_NameField> {
           onSubmitted: (_) => _commit(),
           decoration: const InputDecoration(
             labelText: 'Your name',
-            hintText: 'Arnav',
             helperText: 'Sent to your friend once you are connected.',
             counterText: '',
           ),

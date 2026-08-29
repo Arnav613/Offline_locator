@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import '../../platform/permissions.dart';
 import '../design/brand_mark.dart';
 import '../design/design.dart';
-import 'illustrations.dart';
 
 /// The first thing a new user sees: what the app does, and the two permissions
 /// it cannot work without.
@@ -24,15 +23,20 @@ import 'illustrations.dart';
 /// before tapping Allow, and it made the permission request the first
 /// interaction rather than the last.
 ///
-/// A welcome, three claims, a name, then the ask. Each page makes one point and
-/// draws it. By the time the prompt appears the user has been told what
-/// Bluetooth is for, which is the difference between a grant and a refusal that
-/// can never be undone.
+/// One line, the name, then the ask.
 ///
-/// The welcome page carries no argument at all — just the mark and one line. It
-/// is there because the first screen of an app is the only one whose job is to
-/// say what the app *is*, and the page that used to hold that position was
-/// already making a technical claim about servers.
+/// It used to be four explanatory pages — peer-to-peer, dead reckoning,
+/// rendezvous — each with its own drawing. All three were true and none of them
+/// was being read: nobody installs an app to learn how it works, and three
+/// swipes of technical argument before the first useful screen is a toll, not
+/// an introduction. The explanations still exist where they are actually wanted,
+/// on the hub's readiness list and in the radar's detail sheet, next to the
+/// numbers they are about.
+///
+/// What survives is the single claim worth making up front, which is also the
+/// only one that is hard to believe. The drawings those pages used are still in
+/// `illustrations.dart`, unreferenced, rather than deleted along with the
+/// argument they illustrated.
 class OnboardingScreen extends StatefulWidget {
   /// Called once the permissions are in hand, or once the user has chosen to
   /// carry on without them.
@@ -70,37 +74,12 @@ class _OnboardingScreenState extends State<OnboardingScreen>
   late final TextEditingController _name =
       TextEditingController(text: widget.userName);
 
-  /// The explanatory pages, before the permission ask.
+  /// The one page before the name and the ask.
   static const List<_Page> _intro = [
     _Page(
-      title: 'Find each other',
-      body: 'When the signal is gone and the room is full, this points you at '
-          'the person you came with.',
+      title: 'Find your friend',
+      body: 'Even when there is no signal.',
       welcome: true,
-    ),
-    _Page(
-      art: OnboardingArt.peerToPeer,
-      title: 'No signal needed',
-      body: 'Two phones talk straight to each other over Bluetooth. There is '
-          'no server, no map and no data connection — nothing about where you '
-          'are ever leaves the pair of you, because there is nowhere for it to '
-          'go.',
-    ),
-    _Page(
-      art: OnboardingArt.deadReckoning,
-      title: 'It counts your steps',
-      body: 'Inside, where nothing can see satellites, each phone works out '
-          'where it has moved from its own motion sensors. That is why the '
-          'estimate gets vaguer the further you walk — and why the app always '
-          'tells you how vague it has got.',
-    ),
-    _Page(
-      art: OnboardingArt.rendezvous,
-      title: 'Meeting up resets it',
-      body: 'Whenever the two of you end up in the same place, tap "we are '
-          'together". That sets the drift back to zero. Walking a few steps '
-          'side by side afterwards lines up which way each phone thinks it is '
-          'facing.',
     ),
   ];
 
@@ -237,21 +216,17 @@ class _OnboardingScreenState extends State<OnboardingScreen>
 }
 
 class _Page {
-  /// The drawing above the words, or null on the welcome page, which shows the
-  /// app's own mark instead.
-  final OnboardingArt? art;
-
   final String title;
   final String body;
 
-  /// Sets the page in the larger type. One page opens the app and the rest
-  /// explain it, and typographic weight is how a reader is told which is which.
+  /// Sets the page in the larger type. Only the opening page uses it, and it is
+  /// kept as a flag rather than hard-coded so a second page can be added
+  /// without the first one silently becoming ordinary.
   final bool welcome;
 
   const _Page({
     required this.title,
     required this.body,
-    this.art,
     this.welcome = false,
   });
 }
@@ -269,10 +244,7 @@ class _IntroPage extends StatelessWidget {
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          if (page.art case final art?)
-            OnboardingIllustration(art: art, size: 220)
-          else
-            const BrandMark(size: 128, animated: true),
+          const BrandMark(size: 128, animated: true),
           const SizedBox(height: Spacing.xl),
           Text(
             page.title,
@@ -339,7 +311,6 @@ class _NamePage extends StatelessWidget {
             maxLength: 24,
             decoration: const InputDecoration(
               labelText: 'Your name',
-              hintText: 'Arnav',
               counterText: '',
             ),
           ),
