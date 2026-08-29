@@ -78,9 +78,18 @@ class _RadarScreenState extends State<RadarScreen>
   /// screen, and this is one more fact about the person on the other end of it.
   ///
   /// Guarded on a real change so a peer that reconnects and re-announces the
-  /// same name does not rewrite `session.json` on every reconnection.
+  /// same name does not rewrite the stored pairing on every reconnection.
+  ///
+  /// Ignored outright when the user has renamed this friend by hand. The peer
+  /// announces on every single connection, so without that check a rename made
+  /// in settings would last exactly until the next time the two phones talked —
+  /// which is to say, until the next time the user looked at it. See
+  /// [PairedSession.nameChosenHere] for why the announcement wins everywhere
+  /// else.
   void _onPeerName(String name) {
-    if (!mounted || name == widget.session.peerName) return;
+    if (!mounted) return;
+    if (widget.session.nameChosenHere) return;
+    if (name == widget.session.peerName) return;
     widget.onSessionUpdated?.call(widget.session.copyWith(peerName: name));
   }
 

@@ -3,39 +3,103 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:offline_location/core/model.dart';
 import 'package:offline_location/ui/design/design.dart';
 
-/// Pumps [child] under both themes and fails if either throws.
+/// Pumps [child] under the app theme and fails if it throws.
 ///
-/// Every widget in the design system is used on both, and the class of bug this
-/// catches is the one that is invisible in development: a colour or a style that
-/// only resolves under the brightness the developer happens to be running.
+/// This used to pump under two themes, and the bug it was looking for was a
+/// colour that only resolved under the brightness the developer happened to be
+/// running. There is one brightness now, so that bug cannot exist; what remains
+/// worth checking is that every widget in the design system builds at all under
+/// the real theme rather than under the bare default a careless test provides.
 Future<void> _pumpBoth(WidgetTester tester, Widget child) async {
-  for (final theme in [AppTheme.dark(), AppTheme.light()]) {
-    await tester.pumpWidget(MaterialApp(
-      theme: theme,
-      home: Scaffold(body: SingleChildScrollView(child: child)),
-    ));
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(tester.takeException(), isNull);
-  }
+  await tester.pumpWidget(MaterialApp(
+    theme: AppTheme.dark(),
+    home: Scaffold(body: SingleChildScrollView(child: child)),
+  ));
+  await tester.pump(const Duration(milliseconds: 300));
+  expect(tester.takeException(), isNull);
+}
+
+/// Perceived luminance, for the contrast checks below.
+double _luminance(Color c) => Color(c.toARGB32()).computeLuminance();
+
+/// WCAG contrast ratio between two opaque colours.
+double _contrast(Color a, Color b) {
+  final la = _luminance(a);
+  final lb = _luminance(b);
+  final hi = la > lb ? la : lb;
+  final lo = la > lb ? lb : la;
+  return (hi + 0.05) / (lo + 0.05);
 }
 
 void main() {
   group('theme', () {
-    test('both brightnesses carry the semantic colours', () {
-      for (final theme in [AppTheme.dark(), AppTheme.light()]) {
-        expect(theme.extension<AppColors>(), isNotNull);
+    test('carries the semantic colours', () {
+      expect(AppTheme.dark().extension<AppColors>(), isNotNull);
+    });
+
+    test('is dark, and its surfaces step in one direction', () {
+      final scheme = AppTheme.dark().colorScheme;
+      expect(scheme.brightness, Brightness.dark);
+
+      // The container ladder is what gives a stack of cards its depth. Out of
+      // order — which is easy to do by hand-writing six hex values — and a
+      // "higher" surface reads as a hole instead of as a raised panel.
+      final ladder = [
+        scheme.surfaceContainerLowest,
+        scheme.surfaceContainerLow,
+        scheme.surfaceContainer,
+        scheme.surfaceContainerHigh,
+        scheme.surfaceContainerHighest,
+      ];
+      for (var i = 1; i < ladder.length; i++) {
+        expect(
+          _luminance(ladder[i]),
+          greaterThan(_luminance(ladder[i - 1])),
+          reason: 'container step $i is not lighter than the one below it',
+        );
       }
     });
 
-    test('the two themes are genuinely different palettes', () {
-      // Guards against the light theme being built from the dark values, which
-      // is the usual way a second theme ends up unreadable: identical accents
-      // tuned for a near-black field, on near-white.
-      final dark = AppTheme.dark().extension<AppColors>()!;
-      final light = AppTheme.light().extension<AppColors>()!;
-      expect(dark.tierRanged, isNot(light.tierRanged));
-      expect(dark.statusOk, isNot(light.statusOk));
-      expect(dark.seriesTruth, isNot(light.seriesTruth));
+    test('every semantic colour is readable on the surface it sits on', () {
+      // The failure this catches is the one a retuned palette actually has:
+      // an accent picked to look right next to another accent, which then does
+      // not clear contrast against the dark field it is drawn on. 3:1 is the
+      // WCAG threshold for large text and graphical objects, which is what all
+      // of these are — chips, dial strokes, chart lines.
+      final scheme = AppTheme.dark().colorScheme;
+      final colors = AppColors.dark;
+      final onSurface = <String, Color>{
+        'tierRanged': colors.tierRanged,
+        'tierGlobal': colors.tierGlobal,
+        'tierLinked': colors.tierLinked,
+        'tierStale': colors.tierStale,
+        'tierLost': colors.tierLost,
+        'statusOk': colors.statusOk,
+        'statusDegraded': colors.statusDegraded,
+        'statusDead': colors.statusDead,
+        'seriesEstimate': colors.seriesEstimate,
+        'seriesTruth': colors.seriesTruth,
+        'seriesPeer': colors.seriesPeer,
+        'primary': scheme.primary,
+        'secondary': scheme.secondary,
+      };
+      onSurface.forEach((name, color) {
+        expect(
+          _contrast(color, scheme.surface),
+          greaterThanOrEqualTo(3.0),
+          reason: '$name does not clear 3:1 against the app surface',
+        );
+      });
+    });
+
+    test('the working tiers do not collide with the brand', () {
+      // tierLinked deliberately sits in the brand family — the ordinary state
+      // should look like the app — which is exactly why it needs a floor. Too
+      // close and a LINKED chip disappears into a primary button behind it.
+      expect(
+        _contrast(AppColors.dark.tierLinked, kBrandSeed),
+        greaterThan(1.6),
+      );
     });
 
     testWidgets('semantic colours survive a theme with no extension',
@@ -162,7 +226,7 @@ void main() {
     });
   });
 
-  group('widgets render in both themes', () {
+  group('widgets render', () {
     testWidgets('cards, rows and status', (tester) async {
       await _pumpBoth(
         tester,

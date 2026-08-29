@@ -1,8 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart' show ThemeMode;
-
 import '../platform/log_store.dart';
 
 /// The handful of choices the user gets to make about the app itself.
@@ -25,15 +23,6 @@ class AppSettings {
   /// state rather than an error: someone who skips the field still gets a
   /// working app, and their friend sees the fallback name.
   final String userName;
-
-  /// Light, dark, or whatever the phone is doing.
-  ///
-  /// Defaults to dark rather than to system, and the reasoning is the same one
-  /// that used to justify having no light theme at all: the app is used at
-  /// night, in a dark room, and a phone left in light mode would otherwise
-  /// produce a full-brightness white screen at exactly the wrong moment. The
-  /// difference is that this is now recoverable by anyone who wants daylight.
-  final ThemeMode themeMode;
 
   /// Metres or feet.
   ///
@@ -79,7 +68,6 @@ class AppSettings {
 
   const AppSettings({
     this.userName = '',
-    this.themeMode = ThemeMode.dark,
     this.useImperial = false,
     this.haptics = true,
     this.showDiagnostics = true,
@@ -88,7 +76,6 @@ class AppSettings {
 
   AppSettings copyWith({
     String? userName,
-    ThemeMode? themeMode,
     bool? useImperial,
     bool? haptics,
     bool? showDiagnostics,
@@ -96,7 +83,6 @@ class AppSettings {
   }) =>
       AppSettings(
         userName: userName ?? this.userName,
-        themeMode: themeMode ?? this.themeMode,
         useImperial: useImperial ?? this.useImperial,
         haptics: haptics ?? this.haptics,
         showDiagnostics: showDiagnostics ?? this.showDiagnostics,
@@ -104,9 +90,11 @@ class AppSettings {
       );
 
   Map<String, dynamic> toJson() => {
-        'v': 2,
+        // v3 dropped `themeMode`. A v2 file still carries one; it is simply not
+        // read back, which is the whole migration — the app has one theme now,
+        // so there is no preference left to honour or to reset.
+        'v': 3,
         'userName': userName,
-        'themeMode': themeMode.name,
         'useImperial': useImperial,
         'haptics': haptics,
         'showDiagnostics': showDiagnostics,
@@ -119,13 +107,11 @@ class AppSettings {
   /// bad read here is that the user re-picks a preference; the worst outcome of
   /// being strict is an app that will not start.
   static AppSettings fromJson(Map<String, dynamic> j) {
-    final mode = ThemeMode.values.where((m) => m.name == j['themeMode']);
     return AppSettings(
       // A v1 file predates this field entirely and reads back as unnamed, which
       // is the same state a new install starts in — so the migration is nothing
       // more than the default, and there is no version branch to get wrong.
       userName: (j['userName'] as String? ?? '').trim(),
-      themeMode: mode.isEmpty ? ThemeMode.dark : mode.first,
       useImperial: j['useImperial'] as bool? ?? false,
       haptics: j['haptics'] as bool? ?? true,
       showDiagnostics: j['showDiagnostics'] as bool? ?? true,
@@ -136,11 +122,11 @@ class AppSettings {
 
 /// Where the settings live between launches.
 ///
-/// Built the same way as [SessionStore], and for the same reason: one file, no
+/// Built the same way as [PeerStore], and for the same reason: one file, no
 /// plugin, no key-value store to add to the dependency list. The two are
 /// separate files rather than one because they have unrelated lifetimes — a
-/// pairing is destroyed when the session ends, and losing the user's theme
-/// choice along with it would be a bug.
+/// pairing is destroyed the moment someone removes that friend, and taking the
+/// user's preferences with it would be a bug.
 class SettingsStore {
   final Future<String> Function() directory;
 

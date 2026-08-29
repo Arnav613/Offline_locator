@@ -96,7 +96,7 @@ Future<List<int>> _render(_IconSpec spec) async {
   final markSize = size - inset * 2;
   canvas.save();
   canvas.translate(inset, inset);
-  const BrandMarkPainter(primary: kBrandSeed, accent: kBrandWarm)
+  const BrandMarkPainter(primary: kBrandSeed, accent: kBrandSignal)
       .paint(canvas, Size(markSize, markSize));
   canvas.restore();
 

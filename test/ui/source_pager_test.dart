@@ -66,7 +66,6 @@ const Map<EstimateSource, RelativeSolution> _allSpeaking = {
 Future<void> _pump(
   WidgetTester tester, {
   Map<EstimateSource, RelativeSolution> views = _allSpeaking,
-  bool dark = true,
   Size size = const Size(390, 844),
 }) async {
   tester.view.physicalSize = size;
@@ -75,7 +74,7 @@ Future<void> _pump(
   addTearDown(tester.view.resetDevicePixelRatio);
 
   await tester.pumpWidget(MaterialApp(
-    theme: dark ? AppTheme.dark() : AppTheme.light(),
+    theme: AppTheme.dark(),
     home: Scaffold(
       body: SourcePager(
         state: _state(sourceViews: views),
@@ -101,11 +100,8 @@ void main() {
           EstimateSource.values.toSet());
     });
 
-    testWidgets('renders every source, in both themes', (tester) async {
-      await _pump(tester, dark: true);
-      expect(find.text('All sensors'), findsOneWidget);
-
-      await _pump(tester, dark: false);
+    testWidgets('renders every source', (tester) async {
+      await _pump(tester);
       expect(find.text('All sensors'), findsOneWidget);
     });
 

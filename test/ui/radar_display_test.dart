@@ -38,9 +38,8 @@ Future<void> _paint(
   RadarReadout readout, {
   double sweep = 0.3,
   double arrival = 0,
-  bool dark = true,
 }) async {
-  final theme = dark ? AppTheme.dark() : AppTheme.light();
+  final theme = AppTheme.dark();
   await tester.pumpWidget(MaterialApp(
     theme: theme,
     home: Scaffold(
@@ -53,7 +52,7 @@ Future<void> _paint(
               readout: readout,
               accent: theme.colorScheme.primary,
               dim: theme.hintColor,
-              peer: (dark ? AppColors.dark : AppColors.light).seriesPeer,
+              peer: AppColors.dark.seriesPeer,
               sweep: sweep,
               arrival: arrival,
               labelStyle: AppTextStyles.numericSmall,
@@ -69,9 +68,8 @@ Future<void> _paint(
 
 void main() {
   group('painting', () {
-    testWidgets('a confident estimate, in both themes', (tester) async {
-      await _paint(tester, _readout(), dark: true);
-      await _paint(tester, _readout(), dark: false);
+    testWidgets('a confident estimate', (tester) async {
+      await _paint(tester, _readout());
     });
 
     testWidgets('the arrival flare, at every phase', (tester) async {

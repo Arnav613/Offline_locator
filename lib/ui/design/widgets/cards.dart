@@ -44,19 +44,37 @@ class AppCard extends StatelessWidget {
     final theme = Theme.of(context);
     final accent = this.accent;
 
+    final scheme = theme.colorScheme;
+
     final decoration = BoxDecoration(
-      color: accent == null
-          ? theme.colorScheme.surfaceContainerLow
-          // Low alpha on purpose. A tinted card has to read as "this card is
-          // about something" without becoming the loudest thing on screen — the
-          // accent's job here is to be recognised, not to be read.
-          : accent.withValues(alpha: 0.10),
+      // A neutral card is lit from above rather than filled flat.
+      //
+      // One idea, applied in one place, and it is what stops a screen of these
+      // reading as a stack of grey rectangles: the top edge catches a little
+      // more light than the bottom, so a card looks like a surface at an angle
+      // to a source instead of a shape cut out of the background. The range is
+      // two steps of the container ladder and nothing more — at this size, a
+      // gradient you can see as a gradient is a gradient that has gone wrong.
+      gradient: accent == null
+          ? LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [scheme.surfaceContainer, scheme.surfaceContainerLow],
+            )
+          : null,
+      // Low alpha on purpose. A tinted card has to read as "this card is about
+      // something" without becoming the loudest thing on screen — the accent's
+      // job here is to be recognised, not to be read.
+      color: accent?.withValues(alpha: 0.10),
       borderRadius: Radii.cardRadius,
       border: accent != null
           ? Border.all(color: accent.withValues(alpha: 0.35))
           : outlined
-              ? Border.all(color: theme.colorScheme.outlineVariant)
-              : null,
+              ? Border.all(color: scheme.outlineVariant)
+              // The hairline that closes the top edge. Faint enough to be a
+              // highlight rather than an outline; without it the gradient just
+              // makes the card look like it is fading out.
+              : Border.all(color: scheme.onSurface.withValues(alpha: 0.06)),
     );
 
     final body = Padding(

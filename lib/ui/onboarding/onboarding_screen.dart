@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../platform/permissions.dart';
+import '../design/brand_mark.dart';
 import '../design/design.dart';
 import 'illustrations.dart';
 
@@ -23,9 +24,15 @@ import 'illustrations.dart';
 /// before tapping Allow, and it made the permission request the first
 /// interaction rather than the last.
 ///
-/// Three pages, then the ask. Each page makes one claim and draws it. By the
-/// time the prompt appears the user has been told what Bluetooth is for, which
-/// is the difference between a grant and a refusal that can never be undone.
+/// A welcome, three claims, a name, then the ask. Each page makes one point and
+/// draws it. By the time the prompt appears the user has been told what
+/// Bluetooth is for, which is the difference between a grant and a refusal that
+/// can never be undone.
+///
+/// The welcome page carries no argument at all — just the mark and one line. It
+/// is there because the first screen of an app is the only one whose job is to
+/// say what the app *is*, and the page that used to hold that position was
+/// already making a technical claim about servers.
 class OnboardingScreen extends StatefulWidget {
   /// Called once the permissions are in hand, or once the user has chosen to
   /// carry on without them.
@@ -65,6 +72,12 @@ class _OnboardingScreenState extends State<OnboardingScreen>
 
   /// The explanatory pages, before the permission ask.
   static const List<_Page> _intro = [
+    _Page(
+      title: 'Find each other',
+      body: 'When the signal is gone and the room is full, this points you at '
+          'the person you came with.',
+      welcome: true,
+    ),
     _Page(
       art: OnboardingArt.peerToPeer,
       title: 'No signal needed',
@@ -189,11 +202,11 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                   // The action lives in the persistent footer below rather
                   // than on the page, so the button does not move when the
                   // permission state changes the page's height.
-                  _ => _PermissionsPage(status: _status),
+                  _ => _PermissionsPage(status: _status, onFix: _request),
                 },
               ),
             ),
-            _Dots(count: _pageCount, active: _page),
+            _ProgressRail(count: _pageCount, active: _page),
             const SizedBox(height: Spacing.md),
             Padding(
               padding: const EdgeInsets.fromLTRB(
@@ -224,11 +237,23 @@ class _OnboardingScreenState extends State<OnboardingScreen>
 }
 
 class _Page {
-  final OnboardingArt art;
+  /// The drawing above the words, or null on the welcome page, which shows the
+  /// app's own mark instead.
+  final OnboardingArt? art;
+
   final String title;
   final String body;
 
-  const _Page({required this.art, required this.title, required this.body});
+  /// Sets the page in the larger type. One page opens the app and the rest
+  /// explain it, and typographic weight is how a reader is told which is which.
+  final bool welcome;
+
+  const _Page({
+    required this.title,
+    required this.body,
+    this.art,
+    this.welcome = false,
+  });
 }
 
 class _IntroPage extends StatelessWidget {
@@ -244,12 +269,17 @@ class _IntroPage extends StatelessWidget {
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          OnboardingIllustration(art: page.art, size: 220),
+          if (page.art case final art?)
+            OnboardingIllustration(art: art, size: 220)
+          else
+            const BrandMark(size: 128, animated: true),
           const SizedBox(height: Spacing.xl),
           Text(
             page.title,
             textAlign: TextAlign.center,
-            style: theme.textTheme.headlineMedium,
+            style: page.welcome
+                ? theme.textTheme.displaySmall
+                : theme.textTheme.headlineMedium,
           ),
           const SizedBox(height: Spacing.sm),
           Text(
@@ -328,7 +358,15 @@ class _NamePage extends StatelessWidget {
 class _PermissionsPage extends StatelessWidget {
   final PermissionStatus status;
 
-  const _PermissionsPage({required this.status});
+  /// Grants from the row itself, rather than only from the footer.
+  ///
+  /// The footer button asks for everything at once, which is right when nothing
+  /// has been granted yet and useless in the state that actually strands
+  /// people: one of the two allowed, the other refused, and a single button
+  /// that does not say which one it is about.
+  final VoidCallback onFix;
+
+  const _PermissionsPage({required this.status, required this.onFix});
 
   @override
   Widget build(BuildContext context) {
@@ -358,6 +396,7 @@ class _PermissionsPage extends StatelessWidget {
             why: 'The only way the two phones reach each other once you are '
                 'inside. Nothing identifying is broadcast.',
             state: status.bluetooth,
+            onFix: onFix,
           ),
         ),
         const CardGap(),
@@ -370,6 +409,7 @@ class _PermissionsPage extends StatelessWidget {
                 'Bluetooth at all. It is never uploaded — there is nowhere to '
                 'upload it to.',
             state: status.location,
+            onFix: onFix,
           ),
         ),
         if (status.needsSettings) ...[
@@ -455,18 +495,23 @@ class _PermissionRow extends StatelessWidget {
   final String why;
   final PermissionState state;
 
+  /// Requests this permission, or opens Settings when it can no longer be
+  /// asked for. Null on rows that have nothing to fix.
+  final VoidCallback? onFix;
+
   const _PermissionRow({
     required this.icon,
     required this.title,
     required this.why,
     required this.state,
+    this.onFix,
   });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    // Colours now come from the theme extension rather than from
-    // Colors.greenAccent, which was invisible against a light surface.
+    // Colours come from the theme extension, so this row and every status
+    // readout elsewhere in the app agree about what "allowed" looks like.
     final (badge, health) = switch (state) {
       PermissionState.granted => ('Allowed', HealthStatus.ok),
       PermissionState.blocked => ('Blocked', HealthStatus.dead),
@@ -516,6 +561,31 @@ class _PermissionRow extends StatelessWidget {
                 style: theme.textTheme.bodySmall
                     ?.copyWith(color: context.mutedColor),
               ),
+              // Only where there is something the user can do. A granted
+              // permission and one this phone does not have are both finished
+              // states, and offering an action on either teaches people that
+              // the buttons here do nothing.
+              if (onFix != null &&
+                  !state.isGranted &&
+                  state != PermissionState.unavailable) ...[
+                const SizedBox(height: Spacing.xxs),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton(
+                    onPressed: state.isRequestable
+                        ? onFix
+                        : Permissions.openSettings,
+                    style: TextButton.styleFrom(
+                      padding: EdgeInsets.zero,
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: Text(
+                      state.isRequestable ? 'Allow' : 'Open Settings',
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -524,35 +594,44 @@ class _PermissionRow extends StatelessWidget {
   }
 }
 
-/// Page indicator. The active dot is a stadium rather than a bigger circle, so
-/// position is readable at a glance without counting.
-class _Dots extends StatelessWidget {
+/// How far through setup you are.
+///
+/// A rail of equal segments rather than the row of dots this replaces. Dots say
+/// which page you are on; they do not say how much is left, and "how much is
+/// left" is the only question somebody five screens into an app's setup is
+/// actually asking. Segments behind you stay filled, so the thing that grows is
+/// progress rather than a marker sliding along.
+class _ProgressRail extends StatelessWidget {
   final int count;
   final int active;
 
-  const _Dots({required this.count, required this.active});
+  const _ProgressRail({required this.count, required this.active});
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        for (var i = 0; i < count; i++)
-          AnimatedContainer(
-            duration: Motion.quick,
-            curve: Motion.standard,
-            margin: const EdgeInsets.symmetric(horizontal: 3),
-            width: i == active ? 20 : 7,
-            height: 7,
-            decoration: BoxDecoration(
-              color: i == active
-                  ? theme.colorScheme.primary
-                  : theme.colorScheme.outlineVariant,
-              borderRadius: Radii.pillRadius,
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: Spacing.lg),
+      child: Row(
+        children: [
+          for (var i = 0; i < count; i++)
+            Expanded(
+              child: AnimatedContainer(
+                duration: Motion.moderate,
+                curve: Motion.standard,
+                height: Strokes.thick,
+                margin: const EdgeInsets.symmetric(horizontal: 3),
+                decoration: BoxDecoration(
+                  color: i <= active
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.outlineVariant
+                          .withValues(alpha: 0.4),
+                  borderRadius: Radii.pillRadius,
+                ),
+              ),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 }

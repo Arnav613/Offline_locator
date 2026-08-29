@@ -1,4 +1,3 @@
-import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:offline_location/session/app_settings.dart';
 
@@ -15,7 +14,6 @@ void main() {
 
     test('survives a round trip', () {
       const settings = AppSettings(
-        themeMode: ThemeMode.light,
         useImperial: true,
         haptics: false,
         showDiagnostics: false,
@@ -24,11 +22,33 @@ void main() {
 
       final restored = AppSettings.fromJson(settings.toJson());
 
-      expect(restored.themeMode, ThemeMode.light);
       expect(restored.useImperial, isTrue);
       expect(restored.haptics, isFalse);
       expect(restored.showDiagnostics, isFalse);
       expect(restored.useSatellites, isFalse);
+    });
+
+    test('a v2 file with a theme choice still reads, minus the choice', () {
+      // The app had a light theme and a three-way Appearance toggle; it has
+      // neither now. A settings file from that version still parses, and the
+      // dead key is simply not read back — which is worth a test because the
+      // tempting alternative, failing the parse on an unknown field, would wipe
+      // every other preference the user had set.
+      final old = AppSettings.fromJson(const {
+        'v': 2,
+        'userName': 'Arnav',
+        'themeMode': 'light',
+        'useImperial': true,
+        'haptics': false,
+        'showDiagnostics': false,
+        'useSatellites': false,
+      });
+
+      expect(old.userName, 'Arnav');
+      expect(old.useImperial, isTrue);
+      expect(old.haptics, isFalse);
+      expect(old.showDiagnostics, isFalse);
+      expect(old.useSatellites, isFalse);
     });
 
     test('a settings file written before this option reads as on', () {
@@ -53,7 +73,6 @@ void main() {
 
       expect(off.useSatellites, isFalse);
       expect(off.haptics, isFalse);
-      expect(off.themeMode, settings.themeMode);
     });
 
     test('a malformed file does not lose the fallback', () {

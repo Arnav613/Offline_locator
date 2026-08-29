@@ -18,6 +18,7 @@ export 'palette.dart';
 export 'text_styles.dart';
 export 'theme.dart';
 export 'tokens.dart';
+export 'widgets/avatar.dart';
 export 'widgets/cards.dart';
 export 'widgets/empty_state.dart';
 export 'widgets/metrics.dart';

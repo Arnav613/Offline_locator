@@ -16,13 +16,26 @@ class SettingsScreen extends StatelessWidget {
   final AppSettings settings;
   final ValueChanged<AppSettings> onChanged;
 
-  /// The live pairing, handed straight to the diagnostics screen.
+  /// Everyone this phone has paired with, newest first. May be empty.
+  final List<PairedSession> peers;
+
+  /// Renames a friend on this phone.
   ///
-  /// Without it the diagnostic session would run on its own key and report on a
-  /// parallel session rather than the one the user is in — which is exactly
-  /// backwards for the case this screen exists to serve, opening diagnostics
-  /// while something is going wrong on a real night out.
-  final PairedSession? session;
+  /// Their own phone keeps calling them whatever they called themselves; this
+  /// is the label on your list, and the two are allowed to disagree — which is
+  /// the point, since "Sam" and "Sam from work" are the same person to them and
+  /// two different problems to you.
+  ///
+  /// The name then holds against everything the peer announces, until the two
+  /// phones pair again — see [PairedSession.nameChosenHere].
+  final void Function(String id, String name)? onRenamePeer;
+
+  /// Forgets a friend and destroys the key shared with them. Confirmed here
+  /// before it is called.
+  final ValueChanged<String>? onRemovePeer;
+
+  /// Goes off to pair with somebody new.
+  final VoidCallback? onAddFriend;
 
   /// App version string, shown at the bottom. Passed in rather than read here
   /// so this screen stays a pure function of its inputs.
@@ -46,10 +59,22 @@ class SettingsScreen extends StatelessWidget {
     super.key,
     required this.settings,
     required this.onChanged,
-    this.session,
+    this.peers = const [],
+    this.onRenamePeer,
+    this.onRemovePeer,
+    this.onAddFriend,
     this.version = '1.0.0',
     this.onBack,
   });
+
+  /// The pairing the diagnostics screen runs against.
+  ///
+  /// The first, which is the most recent. Diagnostics needs *a* real session
+  /// key or it reports on a parallel session rather than the one the user is
+  /// in — which is exactly backwards for the case it exists to serve, opening
+  /// it while something is going wrong on a real night out. Which peer is the
+  /// wrong question to put to someone who is already debugging.
+  PairedSession? get _diagnosticSession => peers.firstOrNull;
 
   @override
   Widget build(BuildContext context) {
@@ -74,59 +99,84 @@ class SettingsScreen extends StatelessWidget {
             Spacing.md, Spacing.xs, Spacing.md, Spacing.xl),
         children: [
           const SectionHeader(
-            title: 'You',
-            subtitle: 'What your friend\'s phone calls you.',
+            title: 'Profile',
+            subtitle: 'What the other phone calls you.',
           ),
-          AppCard(
-            child: _NameField(
-              name: settings.userName,
-              onChanged: (v) => onChanged(settings.copyWith(userName: v)),
-            ),
-          ),
-          const SizedBox(height: Spacing.lg),
-          const SectionHeader(title: 'Appearance'),
           AppCard(
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('Theme', style: theme.textTheme.titleSmall),
-                const SizedBox(height: Spacing.xxs),
-                Text(
-                  // Says why the default is what it is, rather than leaving the
-                  // user to wonder why an app ignores their phone's setting.
-                  'Dark by default: this gets used at night, and a bright '
-                  'screen in a dark room is both hard to look at and hard to '
-                  'be discreet with.',
-                  style: theme.textTheme.bodySmall
-                      ?.copyWith(color: context.mutedColor),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                      Spacing.md, Spacing.md, Spacing.md, 0),
+                  child: Row(
+                    children: [
+                      Avatar(name: settings.userName, size: 56),
+                      const SizedBox(width: Spacing.md),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              settings.userName.trim().isEmpty
+                                  ? 'Unnamed'
+                                  : settings.userName,
+                              style: theme.textTheme.titleLarge,
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              'This phone',
+                              style: theme.textTheme.bodySmall
+                                  ?.copyWith(color: context.mutedColor),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(height: Spacing.sm),
-                SegmentedButton<ThemeMode>(
-                  segments: const [
-                    ButtonSegment(
-                      value: ThemeMode.system,
-                      label: Text('System'),
-                      icon: Icon(Icons.brightness_auto, size: 16),
-                    ),
-                    ButtonSegment(
-                      value: ThemeMode.light,
-                      label: Text('Light'),
-                      icon: Icon(Icons.light_mode, size: 16),
-                    ),
-                    ButtonSegment(
-                      value: ThemeMode.dark,
-                      label: Text('Dark'),
-                      icon: Icon(Icons.dark_mode, size: 16),
-                    ),
-                  ],
-                  selected: {settings.themeMode},
-                  showSelectedIcon: false,
-                  onSelectionChanged: (s) =>
-                      onChanged(settings.copyWith(themeMode: s.first)),
+                _NameField(
+                  name: settings.userName,
+                  onChanged: (v) => onChanged(settings.copyWith(userName: v)),
                 ),
               ],
             ),
           ),
+          const SectionGap(),
+          SectionHeader(
+            title: 'Friends',
+            subtitle: peers.isEmpty
+                ? null
+                : 'Phones you can find. Each one is a separate key.',
+            action: onAddFriend == null
+                ? null
+                : TextButton(onPressed: onAddFriend, child: const Text('Add')),
+          ),
+          if (peers.isEmpty)
+            AppCard(
+              child: EmptyState(
+                icon: Icons.people_outline,
+                title: 'Nobody yet',
+                message: 'Pair with a phone that is next to you right now. '
+                    'After that you can find each other with no signal at all.',
+                action: onAddFriend == null
+                    ? null
+                    : ('Pair a phone', onAddFriend!),
+              ),
+            )
+          else
+            AppCard(
+              padding: const EdgeInsets.symmetric(vertical: Spacing.xs),
+              child: Column(
+                children: [
+                  for (final peer in peers)
+                    _FriendRow(
+                      peer: peer,
+                      onRename: onRenamePeer,
+                      onRemove: onRemovePeer,
+                    ),
+                ],
+              ),
+            ),
           const SectionGap(),
           const SectionHeader(title: 'Readouts'),
           AppCard(
@@ -211,7 +261,10 @@ class SettingsScreen extends StatelessWidget {
                     title: const Text('Open diagnostics'),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute(builder: (_) => DebugScreen(session: session)),
+                      MaterialPageRoute(
+                        builder: (_) =>
+                            DebugScreen(session: _diagnosticSession),
+                      ),
                     ),
                   ),
               ],
@@ -223,6 +276,130 @@ class SettingsScreen extends StatelessWidget {
       ),
     );
   }
+}
+
+/// One remembered friend, with the two things you can do about them.
+///
+/// Rename and remove sit behind a menu rather than as two trailing buttons.
+/// A row whose destructive action is one mis-tap from its harmless one is a row
+/// that will eventually destroy a key somebody wanted, and this key cannot be
+/// recovered — the other phone is not carrying a copy you can ask for.
+class _FriendRow extends StatelessWidget {
+  final PairedSession peer;
+  final void Function(String id, String name)? onRename;
+  final ValueChanged<String>? onRemove;
+
+  const _FriendRow({required this.peer, this.onRename, this.onRemove});
+
+  @override
+  Widget build(BuildContext context) {
+    final calibration = peer.bleCalibration;
+    final calibrated = calibration?.isUsable ?? false;
+
+    return ListTile(
+      leading: Avatar(name: peer.peerName),
+      title: Text(peer.peerName),
+      subtitle: Text(
+        // Two facts, in the order someone scanning the list wants them: which
+        // of several pairings this is, then whether it has learnt anything.
+        calibrated
+            ? 'Paired ${_ago(peer.pairedAt)} · calibrated over '
+                '${calibration!.samples} meetups'
+            : 'Paired ${_ago(peer.pairedAt)} · not calibrated yet',
+      ),
+      trailing: onRename == null && onRemove == null
+          ? null
+          : PopupMenuButton<String>(
+              icon: const Icon(Icons.more_horiz),
+              onSelected: (choice) => switch (choice) {
+                'rename' => _rename(context),
+                _ => _confirmRemove(context),
+              },
+              itemBuilder: (context) => [
+                if (onRename != null)
+                  const PopupMenuItem(value: 'rename', child: Text('Rename')),
+                if (onRemove != null)
+                  const PopupMenuItem(
+                    value: 'remove',
+                    child: Text('Forget this friend'),
+                  ),
+              ],
+            ),
+    );
+  }
+
+  Future<void> _rename(BuildContext context) async {
+    final controller = TextEditingController(text: peer.peerName);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Rename'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          textCapitalization: TextCapitalization.words,
+          maxLength: 24,
+          decoration: const InputDecoration(
+            labelText: 'Name',
+            helperText: 'On this phone, until you pair again.',
+            counterText: '',
+          ),
+          onSubmitted: (v) => Navigator.of(context).pop(v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(controller.text),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    final trimmed = name?.trim() ?? '';
+    if (trimmed.isNotEmpty && trimmed != peer.peerName) {
+      onRename?.call(peer.id, trimmed);
+    }
+  }
+
+  Future<void> _confirmRemove(BuildContext context) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Forget ${peer.peerName}?'),
+        content: const Text(
+          'The key the two phones share is destroyed. Finding each other again '
+          'means pairing again, which needs you both in the same place.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Keep'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Forget'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) onRemove?.call(peer.id);
+  }
+}
+
+/// How long ago, to the coarsest unit that is still true.
+String _ago(DateTime then) {
+  final d = DateTime.now().difference(then);
+  if (d.inMinutes < 1) return 'just now';
+  if (d.inMinutes < 60) return '${d.inMinutes} min ago';
+  if (d.inHours < 24) return '${d.inHours}h ago';
+  if (d.inDays == 1) return 'yesterday';
+  if (d.inDays < 30) return '${d.inDays} days ago';
+  final months = d.inDays ~/ 30;
+  return months == 1 ? 'a month ago' : '$months months ago';
 }
 
 /// The one editable string in the app.

@@ -43,8 +43,8 @@ class BrandMarkPainter extends CustomPainter {
 
   /// The gradient behind the mark on the launcher icon and splash.
   static const List<Color> backgroundColors = [
-    Color(0xFF1A1330),
-    Color(0xFF0C0B16),
+    Color(0xFF16233D),
+    Color(0xFF0B0D12),
   ];
 
   @override
@@ -214,7 +214,7 @@ class _BrandMarkState extends State<BrandMark>
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final primary = widget.primary ?? scheme.primary;
-    final accent = widget.accent ?? kBrandWarm;
+    final accent = widget.accent ?? kBrandSignal;
 
     return SizedBox(
       width: widget.size,

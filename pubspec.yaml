@@ -154,7 +154,7 @@ flutter_launcher_icons:
   # foreground to whatever shape the device uses and lays it over the
   # background. A flat colour behind the mark is deliberate — a gradient here
   # would be cropped differently on every launcher.
-  adaptive_icon_background: "#12101F"
+  adaptive_icon_background: "#16233D"
   adaptive_icon_foreground: assets/branding/icon_foreground.png
 
   # Monochrome is what Android 13+ themed icons tint. Reusing the foreground
@@ -184,14 +184,14 @@ flutter_launcher_icons:
 # most devices; the unsuffixed pair covers API 24-30. All four are needed.
 # Each file carries a comment saying the same thing at the point of the edit.
 flutter_native_splash:
-  color: "#0E0E14"
-  color_dark: "#0E0E14"
+  color: "#0F1218"
+  color_dark: "#0F1218"
   image: assets/branding/splash.png
   image_dark: assets/branding/splash.png
   android_12:
-    color: "#0E0E14"
-    color_dark: "#0E0E14"
+    color: "#0F1218"
+    color_dark: "#0F1218"
     image: assets/branding/splash.png
     image_dark: assets/branding/splash.png
-    icon_background_color: "#0E0E14"
-    icon_background_color_dark: "#0E0E14"
+    icon_background_color: "#0F1218"
+    icon_background_color_dark: "#0F1218"

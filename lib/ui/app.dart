@@ -17,12 +17,12 @@ import 'settings/settings_screen.dart';
 /// radar with no session, which is a state that must not exist.
 ///
 /// The hub and the settings screen were added to it rather than being pushed as
-/// routes, for the same reason. [home] is only ever entered holding a session,
-/// so the invariant "you cannot see the radar without a pairing" is still
-/// enforced by the type of [_FlowState._session] being checked once, here,
-/// rather than by every route guarding itself.
+/// routes, for the same reason. The invariant "you cannot see the radar without
+/// a pairing" is enforced by [_FlowState._active] being set in the same
+/// `setState` as every transition into [radar], rather than by every route
+/// guarding itself.
 enum _Stage {
-  /// Reading the stored pairing and settings off disk. Brief, but not
+  /// Reading the stored pairings and settings off disk. Brief, but not
   /// instantaneous, and flashing the pairing screen at someone who is already
   /// paired is worse than a spinner.
   loading,
@@ -30,7 +30,8 @@ enum _Stage {
   onboarding,
   pairing,
 
-  /// The session hub. The launch destination whenever a pairing exists.
+  /// The hub: who this phone knows, and the button that goes and finds one of
+  /// them. The launch destination whenever any pairing exists.
   home,
 
   settings,
@@ -80,17 +81,13 @@ class _RootState extends State<_Root> {
     return MaterialApp(
       title: 'Offline Location',
       debugShowCheckedModeBanner: false,
-      // Dark by default, and the reason has not changed: this is used at night,
-      // in a dark room, often by someone who has been drinking, and a bright
-      // screen is both hostile and conspicuous.
-      //
-      // What has changed is that dark is now a default rather than the only
-      // option. The setup half of the app — onboarding and pairing — happens
-      // in daylight before the night it was built for, and there is no reason
-      // that has to be done on a black screen.
-      themeMode: _settings.themeMode,
-      theme: AppTheme.light(),
-      darkTheme: AppTheme.dark(),
+      // One theme, and the reason has not changed: this is used at night, in a
+      // dark room, often by someone who has been drinking, and a bright screen
+      // is both hostile and conspicuous. The light theme that briefly existed
+      // for the daylight half of the app — onboarding and pairing — was a
+      // second copy of every surface in the product to serve twenty minutes of
+      // its life, and it is gone.
+      theme: AppTheme.dark(),
       home: _Flow(settings: _settings, onSettingsChanged: _update),
     );
   }
@@ -107,10 +104,22 @@ class _Flow extends StatefulWidget {
 }
 
 class _FlowState extends State<_Flow> {
-  final SessionStore _store = SessionStore();
+  final PeerStore _store = PeerStore();
 
   _Stage _stage = _Stage.loading;
-  PairedSession? _session;
+
+  /// Everyone this phone has paired with, newest first.
+  List<PairedSession> _peers = const [];
+
+  /// The one being located, or about to be.
+  ///
+  /// Separate from [_peers] rather than an index into it because it is the
+  /// thing the invariant is about: the radar takes exactly one pairing, and a
+  /// null here is what stops the app reaching it without one. The list can
+  /// change under a running session — a friend removed from settings — and this
+  /// deliberately does not follow, since tearing a live session down from a
+  /// screen the user is not looking at is worse than the stale entry.
+  PairedSession? _active;
 
   @override
   void initState() {
@@ -120,39 +129,36 @@ class _FlowState extends State<_Flow> {
 
   /// Picks up where the last launch left off.
   ///
-  /// An expired or unreadable pairing is deleted by [SessionStore.load] rather
-  /// than surfaced, so the only two outcomes here are "there is a live session"
-  /// and "there is not".
+  /// Expired and unreadable pairings are dropped by [PeerStore.load] rather
+  /// than surfaced, so the only two outcomes here are "this phone knows
+  /// somebody" and "it does not".
   Future<void> _restore() async {
-    final session = await _store.load();
+    final peers = await _store.load();
     if (!mounted) return;
     setState(() {
-      _session = session;
-      // A phone that is already paired lands on the hub, not on the radar.
+      _peers = peers;
+      // A phone that knows somebody lands on the hub, not on the radar.
       //
-      // The pairing still survives the app being killed, which was the point of
-      // the old straight-to-radar launch: the process dying is the one failure
-      // that loses the position estimate outright, and making the user re-pair
-      // on top of that would be adding insult to it. That is preserved. What
-      // changed is that the radar now starts when the user asks for it, because
-      // starting a session — radios, sensors, wake lock — is a thing that
-      // should happen because someone wanted it and not because they opened an
-      // app.
-      //
-      // The cost is one tap before the answer. It is paid for by the hub being
-      // the only screen that can say *why* there is no answer.
-      _stage = session == null ? _Stage.onboarding : _Stage.home;
+      // Pairings still survive the app being killed, which was the point of the
+      // old straight-to-radar launch: the process dying is the one failure that
+      // loses the position estimate outright, and making the user re-pair on
+      // top of that would be adding insult to it. What changed is that the
+      // radar starts when the user asks for it, because starting a session —
+      // radios, sensors, wake lock — should happen because someone wanted it
+      // and not because they opened an app.
+      _stage = peers.isEmpty ? _Stage.onboarding : _Stage.home;
     });
   }
 
   Future<void> _onPaired(PairedSession session) async {
-    await _store.save(session);
+    final peers = await _store.add(session);
     if (!mounted) return;
     setState(() {
-      _session = session;
-      // Straight to the hub. Pairing used to hand off to an outdoor walk that
-      // measured the user's stride before the app was usable; that walk is
-      // gone, and with it the only step between pairing and a working app.
+      _peers = peers;
+      // Pre-selected, because someone who just finished a handshake is standing
+      // next to the person they did it with and is about to walk away from
+      // them.
+      _active = session;
       _stage = _Stage.home;
     });
   }
@@ -164,17 +170,49 @@ class _FlowState extends State<_Flow> {
   /// mid-flight — swapping a filter's measurement model out from under it in the
   /// middle of a night is not worth the two decibels it would buy.
   Future<void> _onSessionUpdated(PairedSession session) async {
-    await _store.save(session);
+    final peers = await _store.update(session);
     if (!mounted) return;
-    _session = session;
+    _peers = peers;
+    _active = session;
   }
 
-  Future<void> _onEnd() async {
-    await _store.clear();
+  /// Renames a friend on this phone.
+  ///
+  /// Marks the name as chosen here, which is what stops the peer's next
+  /// connection announcing its own name over the top of it. It stays that way
+  /// until these two pair again, at which point the handshake produces a new
+  /// entry that has never been renamed and takes the announced name.
+  Future<void> _onRename(String id, String name) async {
+    final peer = _peers.where((p) => p.id == id).firstOrNull;
+    if (peer == null) return;
+    final peers = await _store.update(
+      peer.copyWith(peerName: name, nameChosenHere: true),
+    );
     if (!mounted) return;
     setState(() {
-      _session = null;
-      _stage = _Stage.pairing;
+      _peers = peers;
+      // The running session holds its own copy, so it needs the flag too —
+      // otherwise the rename sticks on disk and is overwritten in memory by the
+      // next announcement on the link that is open right now.
+      if (_active?.id == id) {
+        _active = _active!.copyWith(peerName: name, nameChosenHere: true);
+      }
+    });
+  }
+
+  /// Forgets one friend, destroying the key shared with them.
+  ///
+  /// Where it leaves the user depends on who is left. Dropping someone back to
+  /// the pairing screen because they tidied up a list of three is the wrong
+  /// answer; dropping them there when the list is now empty is the only one,
+  /// since the hub has nothing left to show.
+  Future<void> _onRemove(String id) async {
+    final peers = await _store.remove(id);
+    if (!mounted) return;
+    setState(() {
+      _peers = peers;
+      if (_active?.id == id) _active = null;
+      if (peers.isEmpty) _stage = _Stage.pairing;
     });
   }
 
@@ -184,12 +222,18 @@ class _FlowState extends State<_Flow> {
     // because none of these stages is a route. Without this, a back press on
     // the radar leaves the app entirely while a session is running.
     return PopScope(
-      canPop: _stage == _Stage.onboarding || _stage == _Stage.pairing,
+      canPop: _stage == _Stage.onboarding ||
+          (_stage == _Stage.pairing && _peers.isEmpty),
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         switch (_stage) {
           case _Stage.radar:
           case _Stage.settings:
+            setState(() => _stage = _Stage.home);
+          // Pairing is reachable from the hub now that a phone can add a second
+          // friend, so backing out of it has somewhere to go — unless it was
+          // entered with nobody known, which is the case `canPop` lets through.
+          case _Stage.pairing:
             setState(() => _stage = _Stage.home);
           case _:
             break;
@@ -213,24 +257,34 @@ class _FlowState extends State<_Flow> {
       _Stage.pairing =>
         PairScreen(onPaired: _onPaired, userName: widget.settings.userName),
       _Stage.home => HomeScreen(
-          session: _session!,
+          peers: _peers,
+          active: _active,
           settings: widget.settings,
-          onStart: () => setState(() => _stage = _Stage.radar),
+          onSelect: (peer) => setState(() => _active = peer),
+          onStart: (peer) => setState(() {
+            _active = peer;
+            _stage = _Stage.radar;
+          }),
+          onAddFriend: () => setState(() => _stage = _Stage.pairing),
           onOpenSettings: () => setState(() => _stage = _Stage.settings),
-          onEndSession: _onEnd,
         ),
       _Stage.settings => SettingsScreen(
           settings: widget.settings,
           onChanged: widget.onSettingsChanged,
-          session: _session,
+          peers: _peers,
+          onRenamePeer: _onRename,
+          onRemovePeer: _onRemove,
+          onAddFriend: () => setState(() => _stage = _Stage.pairing),
           // Same destination the back gesture takes, wired explicitly because
           // iOS has no back gesture to offer here — a stage is not a route.
           onBack: () => setState(() => _stage = _Stage.home),
         ),
+      // The `!` is the invariant this whole enum exists to hold: every path into
+      // [_Stage.radar] sets `_active` in the same `setState`.
       _Stage.radar => RadarScreen(
-          session: _session!,
+          session: _active!,
           settings: widget.settings,
-          onEnd: _onEnd,
+          onEnd: () => _onRemove(_active!.id),
           onExit: () => setState(() => _stage = _Stage.home),
           onSessionUpdated: _onSessionUpdated,
         ),

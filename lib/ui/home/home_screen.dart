@@ -29,25 +29,41 @@ import '../design/design.dart';
 /// radar is the screen that answers the one question about the *world*. The
 /// cost is a tap before the answer, which is real and is why "Find them" is the
 /// largest thing here.
+///
+/// It also now answers *who*. A phone can know several people, and picking
+/// between them is a decision that belongs on the screen before the radar
+/// rather than on the radar itself, which has one job and should not grow a
+/// second one.
 class HomeScreen extends StatefulWidget {
-  final PairedSession session;
+  /// Everyone this phone knows, newest first. Never empty — the stage machine
+  /// sends an empty list to pairing instead of here.
+  final List<PairedSession> peers;
+
+  /// The one the screen is currently about, or null to fall back to the first.
+  final PairedSession? active;
+
   final AppSettings settings;
 
-  /// Opens the radar. The only thing on this screen that starts a session.
-  final VoidCallback onStart;
+  /// Changes who the screen is about without starting anything.
+  final ValueChanged<PairedSession> onSelect;
+
+  /// Opens the radar on a peer. The only thing here that starts a session.
+  final ValueChanged<PairedSession> onStart;
+
+  /// Goes off to pair with somebody new.
+  final VoidCallback onAddFriend;
 
   final VoidCallback onOpenSettings;
 
-  /// Ends the pairing and destroys the key. Confirmed before it is called.
-  final VoidCallback onEndSession;
-
   const HomeScreen({
     super.key,
-    required this.session,
+    required this.peers,
+    required this.active,
     required this.settings,
+    required this.onSelect,
     required this.onStart,
+    required this.onAddFriend,
     required this.onOpenSettings,
-    required this.onEndSession,
   });
 
   @override
@@ -104,19 +120,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await Permissions.openSettings();
   }
 
+  /// The peer the screen is about.
+  ///
+  /// Falls back to the first rather than to null. `active` is only unset on the
+  /// first frame after a removal, and a hub with nobody selected is a screen
+  /// with no button on it — the list is never empty here, so there is always a
+  /// defensible answer.
+  PairedSession get _peer => widget.active ?? widget.peers.first;
+
   @override
   Widget build(BuildContext context) {
-    final session = widget.session;
+    final session = _peer;
     final ready = _permissions.ready;
+    final theme = Theme.of(context);
 
     return Scaffold(
       appBar: AppBar(
         titleSpacing: Spacing.md,
-        title: Row(
+        title: const Row(
           children: [
-            const BrandMark(size: 28),
-            const SizedBox(width: Spacing.xs),
-            const Text('Offline Location'),
+            BrandMark(size: 28),
+            SizedBox(width: Spacing.xs),
+            Text('Offline Location'),
           ],
         ),
         actions: [
@@ -141,7 +166,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               _StartButton(
                 peerName: session.peerName,
                 enabled: ready,
-                onPressed: widget.onStart,
+                onPressed: () => widget.onStart(session),
               ),
               if (!ready) ...[
                 const SizedBox(height: Spacing.xs),
@@ -149,10 +174,31 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   'Grant the permissions below first — without them the two '
                   'phones cannot find each other at all.',
                   textAlign: TextAlign.center,
-                  style: Theme.of(context)
-                      .textTheme
-                      .bodySmall
+                  style: theme.textTheme.bodySmall
                       ?.copyWith(color: context.mutedColor),
+                ),
+              ],
+              // The switcher only appears when there is something to switch
+              // between. One friend is the common case and does not need a list
+              // of one above the button that already names them.
+              if (widget.peers.length > 1) ...[
+                const SectionGap(),
+                const SectionHeader(
+                  title: 'Looking for',
+                  subtitle: 'Pick who this is about.',
+                ),
+                AppCard(
+                  padding: const EdgeInsets.symmetric(vertical: Spacing.xs),
+                  child: Column(
+                    children: [
+                      for (final peer in widget.peers)
+                        _PeerRow(
+                          peer: peer,
+                          selected: peer.id == session.id,
+                          onTap: () => widget.onSelect(peer),
+                        ),
+                    ],
+                  ),
                 ),
               ],
               const SectionGap(),
@@ -160,30 +206,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 title: 'Before you set off',
                 subtitle: 'Everything that has to be true for this to work.',
               ),
-              AppCard(
-                child: Column(
-                  children: _readiness(context),
-                ),
-              ),
+              AppCard(child: Column(children: _readiness(context))),
               const SectionGap(),
-              const SectionHeader(title: 'This pairing'),
-              AppCard(
-                padding: const EdgeInsets.symmetric(vertical: Spacing.xs),
-                child: Column(
-                  children: [
-                    ListTile(
-                      leading: Icon(
-                        Icons.link_off,
-                        color: Theme.of(context).colorScheme.error,
-                      ),
-                      title: const Text('End this pairing'),
-                      subtitle: const Text(
-                        'Destroys the shared key. You would pair again from '
-                        'scratch.',
-                      ),
-                      onTap: () => _confirmEnd(context),
-                    ),
-                  ],
+              // Pairing is no longer a one-time event, so the way to it lives
+              // on the screen you are on when you think of it. Removing a
+              // friend does not: that is a destructive action about a list, and
+              // it belongs with the list, in settings.
+              OutlinedButton.icon(
+                onPressed: widget.onAddFriend,
+                icon: const Icon(Icons.person_add_alt_1_outlined, size: 20),
+                label: const Text('Pair with someone new'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(52),
                 ),
               ),
             ],
@@ -198,7 +232,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// This is the list that used to be spread across a banner stack on the
   /// radar, a screen the user only reached after setup, and nowhere at all.
   List<Widget> _readiness(BuildContext context) {
-    final session = widget.session;
+    final session = _peer;
     final p = _permissions;
 
     return [
@@ -305,30 +339,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ),
     ];
   }
-
-  Future<void> _confirmEnd(BuildContext context) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('End the pairing?'),
-        content: Text(
-          'The shared key is destroyed and ${widget.session.peerName} drops '
-          'off this phone. You would have to pair again from scratch.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('Keep it'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('End it'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true) widget.onEndSession();
-  }
 }
 
 /// Who this phone is paired with, and for how much longer.
@@ -352,20 +362,7 @@ class _PeerCard extends StatelessWidget {
       padding: const EdgeInsets.all(Spacing.lg),
       child: Row(
         children: [
-          Container(
-            width: 52,
-            height: 52,
-            decoration: BoxDecoration(
-              color: theme.colorScheme.primary.withValues(alpha: 0.15),
-              shape: BoxShape.circle,
-            ),
-            alignment: Alignment.center,
-            child: Text(
-              _initial(session.peerName),
-              style: theme.textTheme.headlineSmall
-                  ?.copyWith(color: theme.colorScheme.primary),
-            ),
-          ),
+          Avatar(name: session.peerName, size: 52),
           const SizedBox(width: Spacing.md),
           Expanded(
             child: Column(
@@ -409,15 +406,6 @@ class _PeerCard extends StatelessWidget {
     );
   }
 
-  /// First letter, or a neutral glyph for the default "your friend" — an F in a
-  /// circle for someone who never entered a name reads as a name they did not
-  /// choose.
-  static String _initial(String name) {
-    final trimmed = name.trim();
-    if (trimmed.isEmpty || trimmed.toLowerCase() == 'your friend') return '•';
-    return trimmed.characters.first.toUpperCase();
-  }
-
   static String _remaining(Duration d) {
     if (d.inMinutes < 1) return 'under a minute';
     if (d.inHours < 1) return '${d.inMinutes} min';
@@ -425,6 +413,61 @@ class _PeerCard extends StatelessWidget {
     final mins = d.inMinutes % 60;
     return mins == 0 ? '${hours}h' : '${hours}h ${mins}m';
   }
+}
+
+/// One switchable friend.
+///
+/// A radio-button row rather than a chip strip: names are of unpredictable
+/// length, and a horizontal strip of them either scrolls — hiding the person
+/// you are looking for off the right edge — or truncates the one name on the
+/// screen that has to stay readable.
+class _PeerRow extends StatelessWidget {
+  final PairedSession peer;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _PeerRow({
+    required this.peer,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return ListTile(
+      onTap: onTap,
+      leading: Icon(
+        selected ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+        color: selected ? theme.colorScheme.primary : context.mutedColor,
+      ),
+      title: Text(
+        peer.peerName,
+        style: selected
+            ? theme.textTheme.titleMedium
+                ?.copyWith(color: theme.colorScheme.primary)
+            : theme.textTheme.titleMedium,
+      ),
+      subtitle: Text('Paired ${_ago(peer.pairedAt)}'),
+    );
+  }
+}
+
+/// How long ago, to the coarsest unit that is still true.
+///
+/// Top-level so the hub and the settings list describe the same pairing with
+/// the same words; two screens disagreeing about whether something happened
+/// "yesterday" or "1 day ago" is the kind of seam that makes an app feel
+/// assembled rather than built.
+String _ago(DateTime then) {
+  final d = DateTime.now().difference(then);
+  if (d.inMinutes < 1) return 'just now';
+  if (d.inMinutes < 60) return '${d.inMinutes} min ago';
+  if (d.inHours < 24) return '${d.inHours}h ago';
+  if (d.inDays == 1) return 'yesterday';
+  if (d.inDays < 30) return '${d.inDays} days ago';
+  final months = d.inDays ~/ 30;
+  return months == 1 ? 'a month ago' : '$months months ago';
 }
 
 /// The one thing this screen is for.

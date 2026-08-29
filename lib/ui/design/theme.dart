@@ -1,6 +1,3 @@
-// CupertinoPageTransitionsBuilder lives in the cupertino library rather than
-// material, so it has to be imported explicitly.
-import 'package:flutter/cupertino.dart' show CupertinoPageTransitionsBuilder;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -8,50 +5,47 @@ import 'palette.dart';
 import 'text_styles.dart';
 import 'tokens.dart';
 
-/// The app's two themes.
+/// The app's theme.
 ///
-/// Both are built here rather than inline in `MaterialApp` so that the light
-/// and the dark are demonstrably the same construction with a different
-/// brightness — the usual way themes drift apart is one of them getting a
-/// component override the other never receives.
+/// There is one. The app used to build a light theme alongside this from the
+/// same `_build`, on the reasoning that setup happens in daylight even if the
+/// night is what the product is for. That was true and still cost a second set
+/// of every surface, every semantic colour and every component override to
+/// serve a mode nobody asked for — and the two drift apart the moment one of
+/// them gets an override the other does not.
 ///
-/// Dark remains the default. The original reasoning still stands and is worth
-/// repeating: this app is used at night, in a dark room, by someone who may
-/// well have been drinking, and a bright screen is both hostile and
-/// conspicuous. What has changed is only that dark is now a *default* rather
-/// than the sole option — the same app gets used in daylight to set itself up,
-/// and forcing a black screen on someone doing that is its own kind of rude.
+/// So: dark, always. This app is used at night, in a dark room, by someone who
+/// may well have been drinking, and a bright screen is both hostile and
+/// conspicuous.
 abstract final class AppTheme {
-  static ThemeData dark() => _build(Brightness.dark, AppColors.dark);
+  static ThemeData dark() => _build();
 
-  static ThemeData light() => _build(Brightness.light, AppColors.light);
-
-  static ThemeData _build(Brightness brightness, AppColors colors) {
-    final isDark = brightness == Brightness.dark;
+  static ThemeData _build() {
+    const colors = AppColors.dark;
 
     final scheme = ColorScheme.fromSeed(
       seedColor: kBrandSeed,
-      brightness: brightness,
-      // The warm secondary carries the "you found each other" moment and the
-      // friendlier half of the setup flow. Left to itself, a single-seed scheme
-      // makes every accent a neighbour of the seed, and the app ends up
-      // entirely violet — coherent, and completely flat.
-      secondary: kBrandWarm,
+      brightness: Brightness.dark,
+      // The teal secondary carries the "you found each other" moment and the
+      // confirmations leading to it. Left to itself, a single-seed scheme makes
+      // every accent a neighbour of the seed, and the app ends up entirely one
+      // blue — coherent, and completely flat.
+      secondary: kBrandSignal,
     ).copyWith(
-      // Seeded dark surfaces come out a touch blue and a touch light. Pulled
-      // down so the radar's glow has something to sit against; a dial drawn on
-      // a mid-grey field loses most of its contrast range before it starts.
-      surface: isDark ? const Color(0xFF0E0E14) : const Color(0xFFFBFAFF),
-      surfaceContainerLowest:
-          isDark ? const Color(0xFF0A0A0F) : const Color(0xFFFFFFFF),
-      surfaceContainerLow:
-          isDark ? const Color(0xFF13131B) : const Color(0xFFF6F5FA),
-      surfaceContainer:
-          isDark ? const Color(0xFF17171F) : const Color(0xFFF1EFF7),
-      surfaceContainerHigh:
-          isDark ? const Color(0xFF1D1D26) : const Color(0xFFEAE8F2),
-      surfaceContainerHighest:
-          isDark ? const Color(0xFF23232E) : const Color(0xFFE3E1ED),
+      // Dark grey with a navy cast, not neutral black. Seeded dark surfaces
+      // come out both lighter and bluer than this; pulled down so the radar's
+      // glow has something to sit against, since a dial drawn on a mid-grey
+      // field loses most of its contrast range before it starts.
+      //
+      // The steps are even rather than perceptually spaced. Five containers
+      // that each look like the next one dimmed is what makes a card stack read
+      // as one object with depth instead of six unrelated rectangles.
+      surface: const Color(0xFF0F1218),
+      surfaceContainerLowest: const Color(0xFF0B0D12),
+      surfaceContainerLow: const Color(0xFF141821),
+      surfaceContainer: const Color(0xFF191E28),
+      surfaceContainerHigh: const Color(0xFF1F2531),
+      surfaceContainerHighest: const Color(0xFF27303E),
     );
 
     final textTheme = AppTextStyles.textTheme.apply(
@@ -62,11 +56,11 @@ abstract final class AppTheme {
     // The colour for text that is present but secondary — captions, units,
     // "last reset 4 min ago". Used everywhere the old code reached for
     // `theme.hintColor`, which Material 3 does not define meaningfully.
-    final muted = scheme.onSurface.withValues(alpha: isDark ? 0.62 : 0.60);
+    final muted = scheme.onSurface.withValues(alpha: 0.62);
 
     return ThemeData(
       useMaterial3: true,
-      brightness: brightness,
+      brightness: Brightness.dark,
       colorScheme: scheme,
       scaffoldBackgroundColor: scheme.surface,
       textTheme: textTheme,
@@ -83,18 +77,12 @@ abstract final class AppTheme {
         scrolledUnderElevation: 0,
         centerTitle: false,
         titleTextStyle: textTheme.titleLarge,
-        // The status bar has to invert with the theme or it disappears into it.
-        systemOverlayStyle: isDark
-            ? SystemUiOverlayStyle.light.copyWith(
-                statusBarColor: Colors.transparent,
-                systemNavigationBarColor: scheme.surface,
-                systemNavigationBarIconBrightness: Brightness.light,
-              )
-            : SystemUiOverlayStyle.dark.copyWith(
-                statusBarColor: Colors.transparent,
-                systemNavigationBarColor: scheme.surface,
-                systemNavigationBarIconBrightness: Brightness.dark,
-              ),
+        // Light glyphs, because the bar sits on the app's own dark surface.
+        systemOverlayStyle: SystemUiOverlayStyle.light.copyWith(
+          statusBarColor: Colors.transparent,
+          systemNavigationBarColor: scheme.surface,
+          systemNavigationBarIconBrightness: Brightness.light,
+        ),
       ),
 
       cardTheme: CardThemeData(
@@ -106,7 +94,7 @@ abstract final class AppTheme {
       ),
 
       dividerTheme: DividerThemeData(
-        color: scheme.outlineVariant.withValues(alpha: isDark ? 0.35 : 0.6),
+        color: scheme.outlineVariant.withValues(alpha: 0.35),
         thickness: Strokes.hairline,
         space: Spacing.md,
       ),
@@ -126,7 +114,11 @@ abstract final class AppTheme {
         style: OutlinedButton.styleFrom(
           minimumSize: const Size(0, 48),
           padding: const EdgeInsets.symmetric(horizontal: Spacing.lg),
-          side: BorderSide(color: scheme.outlineVariant),
+          // Tinted with the brand rather than the neutral outline. A grey
+          // hairline around a grey button is the default M3 look and reads as
+          // an unfinished control; a faint navy edge reads as a chosen one.
+          side: BorderSide(color: kBrandSeed.withValues(alpha: 0.45)),
+          foregroundColor: scheme.onSurface,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(Radii.md),
           ),

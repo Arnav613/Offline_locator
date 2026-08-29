@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:crypto/crypto.dart';
+
 import '../ble/ephemeral_id.dart';
 import '../core/engine_config.dart';
 import '../core/fusion/ble_range.dart';
@@ -161,6 +163,24 @@ class PairedSession {
   /// pair.
   final String peerName;
 
+  /// Whether [peerName] was typed on *this* phone rather than announced by the
+  /// peer.
+  ///
+  /// It exists to settle a conflict between two things that are both correct.
+  /// A peer announces their own name on every connection and the receiver
+  /// applies it, which is what stops a pair looking at "your friend" all night.
+  /// Someone who renames a friend in settings — "Sam from work", because they
+  /// know two Sams — means it, and having it silently reverted on the next
+  /// connection is the app losing an edit the user made deliberately.
+  ///
+  /// So a hand-typed name wins over the announcement, and stops winning at the
+  /// next **pairing**: a fresh handshake is a fresh key, a fresh entry in the
+  /// list, and this back to false. That is the moment a name should be believed
+  /// again — pairing is done in person, so whoever is standing there is who the
+  /// new entry is about, and carrying an old label onto it would be the
+  /// mistake this flag exists to prevent.
+  final bool nameChosenHere;
+
   final DateTime pairedAt;
 
   /// How long the pairing stays valid, or **null to never expire**.
@@ -174,7 +194,7 @@ class PairedSession {
   ///
   /// Null is now the default, so a pairing lasts until someone ends it. The
   /// deletion path is the one that matters instead, which is why
-  /// [SessionStore.clear] overwrites the file before unlinking it — a key with
+  /// [PeerStore.remove] overwrites the file before rewriting it — a key with
   /// no expiry makes that scrub more important, not less.
   final Duration? lifetime;
 
@@ -185,9 +205,26 @@ class PairedSession {
     required this.key,
     required this.pairedAt,
     this.peerName = 'your friend',
+    this.nameChosenHere = false,
     this.lifetime,
     this.bleCalibration,
   });
+
+  /// A stable handle for this pairing, safe to put in a widget key or a
+  /// callback.
+  ///
+  /// Derived from the key rather than stored, so it needs no migration and
+  /// cannot drift out of step with the pairing it names. It is a **truncated
+  /// hash and never the key itself**: the UI needs to say "remove this one" and
+  /// nothing more, and a screen holding raw key material to identify a list row
+  /// is a key that will eventually be logged by whoever adds the next
+  /// `toString`. Sixteen hex characters is 64 bits, which is far past enough to
+  /// tell apart a list a human is willing to scroll.
+  ///
+  /// Computed on demand. The list is a handful of entries long and this is one
+  /// SHA-256 of 32 bytes; caching it would buy nothing and add a field that
+  /// [copyWith] could forget to carry.
+  String get id => sha256.convert(key.bytes).toString().substring(0, 16);
 
   /// When this stops being valid, or null when it never does.
   DateTime? get expiresAt {
@@ -247,6 +284,7 @@ class PairedSession {
 
   PairedSession copyWith({
     String? peerName,
+    bool? nameChosenHere,
     Duration? lifetime,
     bool clearLifetime = false,
     BleRangeCalibration? bleCalibration,
@@ -255,6 +293,11 @@ class PairedSession {
         key: key,
         pairedAt: pairedAt,
         peerName: peerName ?? this.peerName,
+        // Deliberately not inferred from `peerName` being passed. Both callers
+        // pass a name — the settings rename and the frame that arrives over the
+        // link — and the whole point of the flag is that those two mean
+        // opposite things, so each one says which it is.
+        nameChosenHere: nameChosenHere ?? this.nameChosenHere,
         lifetime: clearLifetime ? null : (lifetime ?? this.lifetime),
         bleCalibration: bleCalibration ?? this.bleCalibration,
       );
@@ -263,6 +306,10 @@ class PairedSession {
         'v': 1,
         'key': key.toBase64(),
         'peerName': peerName,
+        // Written only when set. Absent reads back as false, which is the right
+        // answer for every pairing made before this existed: those names all
+        // came off the wire.
+        if (nameChosenHere) 'nameChosenHere': true,
         'pairedAtMs': pairedAt.millisecondsSinceEpoch,
         // Omitted entirely when there is none, rather than written as a
         // sentinel. A reader that does not find the key gets null from the
@@ -274,6 +321,7 @@ class PairedSession {
   static PairedSession fromJson(Map<String, dynamic> j) => PairedSession(
         key: SessionKey.fromBase64(j['key'] as String),
         peerName: j['peerName'] as String? ?? 'your friend',
+        nameChosenHere: j['nameChosenHere'] as bool? ?? false,
         pairedAt: DateTime.fromMillisecondsSinceEpoch(j['pairedAtMs'] as int),
         // A file written before pairings became permanent carries a twelve-hour
         // lifetime. Honouring it would delete, on first launch after the update,
@@ -300,76 +348,190 @@ class PairedSession {
       'expires ${expiresAt ?? 'never'})';
 }
 
-/// Where the pairing lives between launches.
+/// Where the pairings live between launches.
 ///
-/// One file, one session. There is no list: the app pairs with exactly one
-/// phone at a time, and a "sessions" table would be a feature nobody asked for
-/// carrying a key nobody meant to keep.
-class SessionStore {
+/// One file, a list of peers. It used to be one file and exactly one peer, on
+/// the reasoning that a "sessions" table would be a feature nobody asked for
+/// carrying a key nobody meant to keep. The second half of that is still true
+/// and is why [remove] scrubs; the first half stopped being true the moment the
+/// app had a friends list, because the same two people pairing again next week
+/// were re-doing a handshake the phone already had the answer to.
+///
+/// The engine is still strictly one peer at a time. This stores who you *know*;
+/// choosing which of them to go and find is a decision made a layer up.
+class PeerStore {
   /// Resolves the directory to write into. Injectable so tests can point at a
   /// temporary directory instead of a method channel.
   final Future<String> Function() directory;
 
-  SessionStore({Future<String> Function()? directory})
+  PeerStore({Future<String> Function()? directory})
       : directory = directory ?? LogStore.secureDirectory;
 
-  static const String fileName = 'session.json';
+  static const String fileName = 'peers.json';
+
+  /// The single-session file this store replaced.
+  ///
+  /// Read once, on the first load that finds no [fileName], and scrubbed away
+  /// after. Kept as a constant rather than inlined because the migration test
+  /// has to write one.
+  static const String legacyFileName = 'session.json';
 
   Future<File> _file() async =>
       File('${await directory()}${Platform.pathSeparator}$fileName');
 
-  /// The stored pairing, or null if there is none.
+  Future<File> _legacyFile() async =>
+      File('${await directory()}${Platform.pathSeparator}$legacyFileName');
+
+  /// Every pairing this phone remembers, newest first.
   ///
-  /// An expired session is deleted rather than returned, so expiry happens even
-  /// on a launch where the user never reaches a screen that would check.
+  /// Always a fresh growable list, including when it is empty. The mutators
+  /// below read through this and then edit what comes back, so handing out a
+  /// `const []` — or, worse, a list somebody else is holding — turns adding
+  /// your first friend into a runtime error.
   ///
-  /// A corrupt file is treated the same way. There is nothing to recover — the
-  /// key either decodes or it does not — and leaving it in place would mean
-  /// failing identically on every launch forever.
-  Future<PairedSession?> load({DateTime? now}) async {
+  /// Expired and unreadable entries are dropped rather than returned, and the
+  /// file is rewritten without them, so expiry happens even on a launch where
+  /// the user never reaches a screen that would check. A single corrupt entry
+  /// costs that entry and not the list — which is the one real advantage of
+  /// this shape over the old one, where a bad parse meant losing the only
+  /// pairing you had.
+  Future<List<PairedSession>> load({DateTime? now}) async {
     final file = await _file();
-    if (!await file.exists()) return null;
-    PairedSession session;
+    if (!await file.exists()) return _migrate(now: now);
+
+
+    List<dynamic> raw;
     try {
       final json = jsonDecode(await file.readAsString());
-      session = PairedSession.fromJson((json as Map).cast<String, dynamic>());
+      raw = (json as Map)['peers'] as List<dynamic>;
     } catch (_) {
-      await clear();
-      return null;
+      await _scrub(file);
+      return [];
     }
-    if (session.isExpired(now: now)) {
-      await clear();
-      return null;
+
+    final peers = <PairedSession>[];
+    for (final entry in raw) {
+      try {
+        final peer =
+            PairedSession.fromJson((entry as Map).cast<String, dynamic>());
+        if (!peer.isExpired(now: now)) peers.add(peer);
+      } catch (_) {
+        // One unreadable peer. Skipping it drops it on the next write.
+      }
     }
-    return session;
+    if (peers.length != raw.length) await _write(peers);
+    return peers;
   }
 
-  Future<void> save(PairedSession session) async {
+  /// Adds a pairing, or replaces the existing one with the same [PairedSession.id].
+  ///
+  /// Re-pairing with someone you already know produces a *new* key and so a new
+  /// id, which means it lands as a second entry rather than replacing the
+  /// first. That is correct — they are two different shared secrets and only
+  /// one of them is the one the other phone kept — but it is why the settings
+  /// list has to show when each was paired.
+  Future<List<PairedSession>> add(PairedSession session) async {
+    final peers = await load();
+    peers.removeWhere((p) => p.id == session.id);
+    // Newest first: the pairing you just made is the one you are about to use.
+    final next = [session, ...peers];
+    await _write(next);
+    return next;
+  }
+
+  /// Replaces a peer in place, keeping its position.
+  ///
+  /// For what a running session learns about a pairing — the radio calibration
+  /// — and for renaming. A peer that is no longer in the list is not re-added;
+  /// it was removed while a session was running, and resurrecting a key the
+  /// user deleted is the one outcome this must not have.
+  Future<List<PairedSession>> update(PairedSession session) async {
+    final peers = await load();
+    final at = peers.indexWhere((p) => p.id == session.id);
+    if (at < 0) return peers;
+    peers[at] = session;
+    await _write(peers);
+    return peers;
+  }
+
+  /// Forgets one pairing and destroys its key.
+  Future<List<PairedSession>> remove(String id) async {
+    final peers = await load();
+    peers.removeWhere((p) => p.id == id);
+    if (peers.isEmpty) {
+      await clear();
+      return [];
+    }
+    await _write(peers);
+    return peers;
+  }
+
+  /// Forgets everyone.
+  Future<void> clear() async => _scrub(await _file());
+
+  /// Writes the whole list, scrubbing what was there first.
+  ///
+  /// The scrub matters on every write and not only on delete, which is the part
+  /// that is easy to get wrong: removing one peer of three rewrites the file
+  /// shorter, and without the overwrite the tail of the old file — containing
+  /// the key that was just deleted — stays on disk behind the new content.
+  ///
+  /// On flash storage this is not a guarantee. The controller may well put the
+  /// zeros in a different physical block and leave the original intact. It
+  /// costs one write and it removes the key from anything that reads the file
+  /// back by path, which is the realistic case.
+  Future<void> _write(List<PairedSession> peers) async {
     final file = await _file();
     await file.parent.create(recursive: true);
-    await file.writeAsString(jsonEncode(session.toJson()), flush: true);
+    await _zero(file);
+    await file.writeAsString(
+      jsonEncode({'v': 1, 'peers': [for (final p in peers) p.toJson()]}),
+      flush: true,
+    );
   }
 
-  /// Ends the pairing and destroys the key.
-  ///
-  /// The file is overwritten with a same-length run of zeros before being
-  /// deleted. On flash storage that is not a guarantee — the controller may
-  /// well write the zeros to a different physical block and leave the original
-  /// intact — but it costs one write and it removes the key from anything that
-  /// reads the file back by path, which is the realistic case.
-  Future<void> clear() async {
-    final file = await _file();
-    if (!await file.exists()) return;
+  /// Overwrites a file with zeros, if it is there.
+  Future<void> _zero(File file) async {
     try {
-      final length = await file.length();
-      await file.writeAsString('0' * length, flush: true);
+      if (!await file.exists()) return;
+      await file.writeAsString('0' * await file.length(), flush: true);
     } catch (_) {
-      // Best effort. A failure to overwrite must not stop the delete.
+      // Best effort. A failure to overwrite must not stop the write or the
+      // delete that follows it.
     }
+  }
+
+  Future<void> _scrub(File file) async {
+    if (!await file.exists()) return;
+    await _zero(file);
     try {
       await file.delete();
     } catch (_) {
       // Already gone, or read-only. Nothing further to try.
     }
+  }
+
+  /// Brings a pre-list install forward: one pairing becomes a list of one.
+  ///
+  /// Runs only when there is no peers file at all, so it cannot resurrect a
+  /// friend the user removed after upgrading. The old file is scrubbed rather
+  /// than left in place, because leaving it would leave a live key on disk that
+  /// nothing reads and therefore nothing ever deletes.
+  Future<List<PairedSession>> _migrate({DateTime? now}) async {
+    final legacy = await _legacyFile();
+    if (!await legacy.exists()) return [];
+
+    PairedSession? session;
+    try {
+      final json = jsonDecode(await legacy.readAsString());
+      session = PairedSession.fromJson((json as Map).cast<String, dynamic>());
+    } catch (_) {
+      session = null;
+    }
+    await _scrub(legacy);
+
+    if (session == null || session.isExpired(now: now)) return [];
+    await _write([session]);
+    return [session];
   }
 }

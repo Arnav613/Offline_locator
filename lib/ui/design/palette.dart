@@ -4,18 +4,31 @@ import '../../core/model.dart';
 
 /// The brand seed.
 ///
-/// Kept from the original theme. It was the app's only design token, and there
-/// is no reason to spend the identity change on a colour nobody was unhappy
-/// with; everything else in this file is built around it.
-const Color kBrandSeed = Color(0xFF7C5CFF);
-
-/// A secondary brand hue, used for the "found each other" state and for the
-/// warm half of the consumer flow.
+/// Navy. The app is a compass you hold in a dark room, and the two products it
+/// sits next to in someone's head — a maps app and a torch — are both blue for
+/// the same reason: it is the hue that reads as instrumentation rather than as
+/// decoration.
 ///
-/// Chosen to sit far from the seed on the wheel without being its complement —
-/// complements vibrate against each other at small sizes, which is exactly the
-/// size everything on the radar is.
-const Color kBrandWarm = Color(0xFFFFB35C);
+/// It replaces a violet that came from nowhere in particular. Violet is what a
+/// Material 3 scheme produces when nobody chooses, and a surface generated
+/// entirely from an unchosen seed looks generated.
+///
+/// Light enough to clear 4.5:1 as text on the darkest container, saturated
+/// enough not to grey out at the one-pixel widths the radar draws it.
+const Color kBrandSeed = Color(0xFF3B6FE0);
+
+/// The second brand colour: arrival.
+///
+/// It carries one moment — the phones are together, stop walking — plus the
+/// confirmations along the way that lead to it. That is a small budget, and
+/// spending it on a colour the eye reads as *good news* rather than as
+/// *warning* is the point.
+///
+/// Teal rather than the orange this used to be. Orange against violet was two
+/// unrelated hues sharing a screen; teal sits a fixed distance from the navy on
+/// the cool side, so the two never fight and arrival still cannot be mistaken
+/// for the brand.
+const Color kBrandSignal = Color(0xFF23D6B0);
 
 /// The colours the app assigns *meaning* to.
 ///
@@ -23,12 +36,20 @@ const Color kBrandWarm = Color(0xFFFFB35C);
 /// producing a coherent set of surfaces and terrible at producing "this sensor
 /// is dead" — a seeded scheme has `error` and nothing else, so before this
 /// existed the meaningful colours were raw `Colors.greenAccent`-style constants
-/// scattered through the widgets. Those ignore the theme entirely: they are the
-/// same value in light mode, where several of them are close to invisible.
+/// scattered through the widgets, agreeing with nothing and named after their
+/// hue rather than after what they meant.
 ///
-/// Everything here is resolved per brightness and reached through
+/// Everything here is reached through
 /// `Theme.of(context).extension<AppColors>()!`, or more conveniently through
 /// the `context.appColors` getter at the bottom of this file.
+///
+/// ## One brightness
+///
+/// There used to be a light set here as well. It is gone, and so is the
+/// Appearance toggle: this app is used at night, in a dark room, often by
+/// someone who has been drinking, and a bright screen is both hostile and
+/// conspicuous. Maintaining a second set of twenty-one semantic colours for a
+/// mode the product does not want was carrying a liability to look thorough.
 ///
 /// ## Hue is never the only channel
 ///
@@ -55,6 +76,12 @@ class AppColors extends ThemeExtension<AppColors> {
 
   /// Connected, dead reckoning with radio range folded in. The normal indoor
   /// case, and therefore the one that must look ordinary rather than degraded.
+  ///
+  /// Sits in the brand's own family, several steps lighter than the seed. That
+  /// is deliberate now that the seed is blue: the ordinary working state should
+  /// look like the app, and the tier nobody needs to react to is the right
+  /// place to spend the quietest colour. Lifted well clear of [kBrandSeed] in
+  /// lightness so a chip never disappears into a button behind it.
   final Color tierLinked;
 
   /// The link is gone; this is the last thing we knew, ageing.
@@ -86,7 +113,8 @@ class AppColors extends ThemeExtension<AppColors> {
   // The debug charts and the track view draw these against each other, so they
   // are defined together and must stay mutually distinguishable.
 
-  /// What the estimator believes. The subject of every plot.
+  /// What the estimator believes. The subject of every plot, and so the one
+  /// series that follows the brand.
   final Color seriesEstimate;
 
   /// GPS truth. Deliberately never fed back into the estimate, and drawn in a
@@ -94,6 +122,11 @@ class AppColors extends ThemeExtension<AppColors> {
   final Color seriesTruth;
 
   /// The peer's own reported track.
+  ///
+  /// The one warm colour left in the app. It survived the move off orange
+  /// because a chart is the single place where separation beats brand
+  /// coherence: this line is drawn on top of three cool ones, and making it a
+  /// fourth cool one to match the theme would cost more than it buys.
   final Color seriesPeer;
 
   /// A raw, unsmoothed input — RSSI before the median filter, for instance.
@@ -137,63 +170,36 @@ class AppColors extends ThemeExtension<AppColors> {
     required this.chartSurface,
   });
 
-  /// Dark is the default brightness, so these are the values that were tuned
-  /// first; the light set below is derived from them by darkening rather than
-  /// by picking again, which is what keeps the two themes recognisably the same
-  /// product.
+  /// The app's semantic colours. There is only the one set.
+  ///
+  /// Retuned around the navy seed rather than carried over. Three of these had
+  /// to move and the rest did not: `tierLinked` was a near-indigo that a blue
+  /// primary would have swallowed, and `seriesEstimate` and its band were
+  /// derived from the old violet, so they follow the seed by construction. The
+  /// warm end of the tier ramp is unchanged, because what it means — you should
+  /// feel something about this one — did not change with the brand.
   static const AppColors dark = AppColors(
     tierRanged: Color(0xFF5EEAD4),
-    tierGlobal: Color(0xFF7DD3FC),
-    tierLinked: Color(0xFFA5B4FC),
-    tierStale: Color(0xFFFBBF24),
-    tierLost: Color(0xFFFB7185),
+    tierGlobal: Color(0xFF67C8F0),
+    tierLinked: Color(0xFF8FA9F0),
+    tierStale: Color(0xFFF0B429),
+    tierLost: Color(0xFFF2647A),
     confidenceHigh: Color(0xFF5EEAD4),
-    confidenceMedium: Color(0xFFFBBF24),
-    confidenceLow: Color(0xFFFB7185),
+    confidenceMedium: Color(0xFFF0B429),
+    confidenceLow: Color(0xFFF2647A),
     statusOk: Color(0xFF4ADE80),
-    statusDegraded: Color(0xFFFBBF24),
-    statusDead: Color(0xFFFB7185),
-    statusUnsupported: Color(0xFF6B7280),
-    seriesEstimate: Color(0xFF9F87FF),
+    statusDegraded: Color(0xFFF0B429),
+    statusDead: Color(0xFFF2647A),
+    statusUnsupported: Color(0xFF6B7480),
+    seriesEstimate: Color(0xFF7AA0FF),
     seriesTruth: Color(0xFF4ADE80),
-    seriesPeer: Color(0xFFFFB35C),
+    seriesPeer: Color(0xFFE0A96D),
     seriesRaw: Color(0xFF64748B),
-    seriesBand: Color(0x339F87FF),
-    seriesEvent: Color(0xFF7DD3FC),
+    seriesBand: Color(0x337AA0FF),
+    seriesEvent: Color(0xFF23D6B0),
     chartGrid: Color(0x1FFFFFFF),
     chartAxis: Color(0x66FFFFFF),
-    chartSurface: Color(0xFF15151E),
-  );
-
-  /// Light mode.
-  ///
-  /// The same hues at lower lightness and higher saturation. Accents that read
-  /// well on a near-black surface are washed out on a near-white one — the dark
-  /// set's `tierRanged` in particular is close to unreadable as text on white —
-  /// so each is darkened until it clears contrast against a light surface
-  /// rather than reused as-is.
-  static const AppColors light = AppColors(
-    tierRanged: Color(0xFF0D9488),
-    tierGlobal: Color(0xFF0284C7),
-    tierLinked: Color(0xFF4F46E5),
-    tierStale: Color(0xFFB45309),
-    tierLost: Color(0xFFBE123C),
-    confidenceHigh: Color(0xFF0D9488),
-    confidenceMedium: Color(0xFFB45309),
-    confidenceLow: Color(0xFFBE123C),
-    statusOk: Color(0xFF15803D),
-    statusDegraded: Color(0xFFB45309),
-    statusDead: Color(0xFFBE123C),
-    statusUnsupported: Color(0xFF9CA3AF),
-    seriesEstimate: Color(0xFF6D48F0),
-    seriesTruth: Color(0xFF15803D),
-    seriesPeer: Color(0xFFC2620A),
-    seriesRaw: Color(0xFF94A3B8),
-    seriesBand: Color(0x336D48F0),
-    seriesEvent: Color(0xFF0284C7),
-    chartGrid: Color(0x14000000),
-    chartAxis: Color(0x66000000),
-    chartSurface: Color(0xFFF6F5FA),
+    chartSurface: Color(0xFF141821),
   );
 
   /// The colour for a tier, so the radar chip and every debug readout agree.
@@ -363,29 +369,23 @@ abstract final class FixedSurfaces {
   /// The scrim that makes the above legible over an arbitrary scene.
   static const Color cameraScrim = Color(0x8A000000);
 
-  /// A QR code's quiet zone and modules. Fixed for scannability, in both
-  /// themes.
+  /// A QR code's quiet zone and modules. Fixed for scannability.
   static const Color qrBackground = Color(0xFFFFFFFF);
-  static const Color qrForeground = Color(0xFF12121A);
+  static const Color qrForeground = Color(0xFF0F1218);
 }
 
 /// Shorthand for the extension lookup, which is otherwise a mouthful at every
 /// call site.
 extension AppColorsContext on BuildContext {
-  /// The semantic colours for the ambient theme.
+  /// The app's semantic colours.
   ///
-  /// Falls back to the built-in set for the ambient brightness rather than
-  /// asserting the extension is installed. [AppTheme] always installs it, so in
-  /// the app this never fires — but a widget test that pumps a bare
-  /// `MaterialApp`, or any future route built under someone else's theme, would
-  /// otherwise crash on a colour lookup. A screen rendering in slightly wrong
-  /// greens is a bug; a screen that throws instead of rendering is an outage,
-  /// and this is not a difference worth an exception over.
-  AppColors get appColors {
-    final theme = Theme.of(this);
-    return theme.extension<AppColors>() ??
-        (theme.brightness == Brightness.dark
-            ? AppColors.dark
-            : AppColors.light);
-  }
+  /// Falls back to the built-in set rather than asserting the extension is
+  /// installed. [AppTheme] always installs it, so in the app this never fires —
+  /// but a widget test that pumps a bare `MaterialApp`, or any future route
+  /// built under someone else's theme, would otherwise crash on a colour
+  /// lookup. A screen rendering in slightly wrong greens is a bug; a screen
+  /// that throws instead of rendering is an outage, and this is not a
+  /// difference worth an exception over.
+  AppColors get appColors =>
+      Theme.of(this).extension<AppColors>() ?? AppColors.dark;
 }
