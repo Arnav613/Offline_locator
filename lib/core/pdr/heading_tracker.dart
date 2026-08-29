@@ -63,8 +63,8 @@ class HeadingTracker {
   final HeadingConfig config;
 
   /// Expected local field strength, microtesla, and the tolerance around it.
-  /// Refined during the outdoor calibration walk where the magnetometer still
-  /// works.
+  /// Configured rather than measured: the outdoor walk that used to refine it
+  /// no longer exists.
   final double expectedFieldUt;
   final double fieldToleranceUt;
   final Duration stabilityWindow;
@@ -441,9 +441,9 @@ class HeadingTracker {
     _offsetSigma += config.driftSigmaPerSecond * dt;
   }
 
-  /// Adopts a known absolute heading. Used by the outdoor calibration walk,
-  /// where GPS course-over-ground gives a trustworthy reference, and by UWB
-  /// bearing fixes in Phase 5.
+  /// Adopts a known absolute heading. Used by UWB bearing fixes in Phase 5.
+  /// The outdoor calibration walk was its other caller, via GPS
+  /// course-over-ground, until that walk was removed.
   void applyAbsoluteHeading(double headingRad, {required Micros t, double? sigma}) {
     final rawYaw = _rawYaw;
     if (rawYaw == null) return;

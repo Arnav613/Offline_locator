@@ -365,9 +365,10 @@ class _PermissionsPage extends StatelessWidget {
           child: _PermissionRow(
             icon: Icons.my_location,
             title: 'Location',
-            why: 'Used outside, before you go in, to work out your stride. '
-                'Android also requires it to scan for Bluetooth at all. It is '
-                'never uploaded — there is nowhere to upload it to.',
+            why: 'Lets the two of you fall back on satellites while you can '
+                'still see the sky. Android also requires it to scan for '
+                'Bluetooth at all. It is never uploaded — there is nowhere to '
+                'upload it to.',
             state: status.location,
           ),
         ),

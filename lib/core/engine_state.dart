@@ -20,8 +20,14 @@ class EngineState {
   final bool sessionActive;
   final Micros? sessionStart;
 
-  /// True once the outdoor calibration walk has fixed the shared origin, the
-  /// common heading reference and this user's step length.
+  /// True once a `calibrationComplete` action has been seen.
+  ///
+  /// The doc here used to claim this meant the shared origin, the common
+  /// heading reference and the user's step length were all known. It never did:
+  /// the origin and the heading reference come from a rendezvous, and nothing
+  /// in the engine has ever read this flag. Since the outdoor walk was removed
+  /// nothing fires the action either, so on a live session this is now always
+  /// false. It survives for replays of logs recorded while the walk existed.
   final bool calibrated;
 
   // --- Own dead-reckoned state ---------------------------------------------

@@ -132,8 +132,8 @@ class _RadarScreenState extends State<RadarScreen>
 
   Future<void> _start() async {
     // GNSS used to be hard-off here, on the reasoning that indoors it costs
-    // battery for fixes that are wall reflections and the one thing it was
-    // needed for — the stride — was already solved on the calibration screen.
+    // battery for fixes that are wall reflections, and the one thing it was
+    // needed for — the stride — was solved before the session began.
     //
     // That reasoning was written before the satellite fallback existed, and it
     // outlived it: the fallback shipped, and this line kept the whole of it
@@ -145,12 +145,11 @@ class _RadarScreenState extends State<RadarScreen>
       label: 'session',
       gps: widget.settings.useSatellites,
     );
-    if (!mounted) return;
-    // Tells the engine the stride is measured rather than assumed, which is
-    // what stops the confidence cone opening at the uncalibrated rate.
-    if (widget.session.isCalibrated) {
-      _live.act(UserAction.calibrationComplete);
-    }
+    // No `calibrationComplete` is sent any more. It used to fire here when a
+    // stored stride measurement existed, to stop the confidence cone opening at
+    // the uncalibrated rate; the outdoor walk that produced that measurement is
+    // gone, so every session now runs on the assumed stride and the wider cone
+    // is the honest one.
   }
 
   /// The observation already folded into the stored calibration, so the same

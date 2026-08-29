@@ -393,10 +393,12 @@ class Engine {
     // [snapshot]. See [global].
     global.addSelf(e, estimate: _selfPosition);
 
-    // Phase 4: during the calibration walk this fixes the shared origin, solves
-    // the heading offset from course-over-ground, and calibrates step length.
-    // That is a separate, opt-in path — it must not be folded in here, or the
-    // truth track stops being independent of the estimate it scores.
+    // There was once a Phase 4 path here in which the calibration walk fixed
+    // the shared origin, solved the heading offset from course-over-ground and
+    // calibrated step length. The walk is gone. The rule it was written to
+    // protect outlives it and is the reason this stays a comment rather than
+    // code: nothing GPS measures may reach the estimator, or the truth track
+    // stops being independent of the estimate it scores.
   }
 
   /// A fix from the peer's receiver.

@@ -71,10 +71,19 @@ class StepLengthEstimator {
 
   /// Solves `k` from a walk of known distance.
   ///
-  /// Called at the end of the outdoor calibration walk with the GPS-measured
-  /// distance and every step detected over it. Returns false and leaves the
-  /// existing gain alone if the result is implausible, which is the common case
-  /// when the GPS fix was poor or the user did not actually walk.
+  /// **Nothing in the app calls this.** Its one caller was the outdoor
+  /// calibration walk, which was removed as too tedious to be worth asking for;
+  /// every session now runs on the population default gain and the wide
+  /// [gainSigma] that goes with it. It is kept, tested, and reachable from
+  /// `tools/calibrate.dart`, because the measurement it performs is still the
+  /// only thing that can settle the gain — a closed loop carries no information
+  /// about scale — and the day a distance looks wrong in the field, this is how
+  /// it gets checked against a recorded log.
+  ///
+  /// Takes the GPS-measured distance and every step detected over it. Returns
+  /// false and leaves the existing gain alone if the result is implausible,
+  /// which is the common case when the GPS fix was poor or the user did not
+  /// actually walk.
   bool calibrate({required double knownDistanceM, required List<Step> steps}) {
     if (steps.isEmpty || knownDistanceM <= 0) return false;
 

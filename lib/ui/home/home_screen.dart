@@ -36,9 +36,6 @@ class HomeScreen extends StatefulWidget {
   /// Opens the radar. The only thing on this screen that starts a session.
   final VoidCallback onStart;
 
-  /// Runs the calibration walk again.
-  final VoidCallback onRecalibrate;
-
   final VoidCallback onOpenSettings;
 
   /// Ends the pairing and destroys the key. Confirmed before it is called.
@@ -49,7 +46,6 @@ class HomeScreen extends StatefulWidget {
     required this.session,
     required this.settings,
     required this.onStart,
-    required this.onRecalibrate,
     required this.onOpenSettings,
     required this.onEndSession,
   });
@@ -176,17 +172,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 child: Column(
                   children: [
                     ListTile(
-                      leading: const Icon(Icons.straighten),
-                      title: const Text('Measure your stride again'),
-                      subtitle: Text(
-                        session.isCalibrated
-                            ? 'Walk outdoors for a few minutes to re-solve it.'
-                            : 'Not measured yet. This is the single biggest '
-                                'thing you can do for accuracy.',
-                      ),
-                      onTap: widget.onRecalibrate,
-                    ),
-                    ListTile(
                       leading: Icon(
                         Icons.link_off,
                         color: Theme.of(context).colorScheme.error,
@@ -271,20 +256,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       ),
       const Divider(),
       StatusRow(
-        status:
-            session.isCalibrated ? HealthStatus.ok : HealthStatus.degraded,
+        // Never a fault, and deliberately not drawn as one. An assumed stride
+        // is now the only state there is — the outdoor walk that used to
+        // measure it is gone — and a permanently amber row for something the
+        // user cannot act on is how a status list teaches people to stop
+        // reading it. It stays on the list because the number it describes is
+        // the one that scales every distance the app reports, and the user is
+        // owed the knowledge that it was assumed rather than measured.
+        status: HealthStatus.unknown,
         label: 'Your stride',
-        detail: session.isCalibrated
-            ? 'Measured over ${session.calibration!.distanceM.round()} m. '
-                'Distances are tighter because of it.'
-            : 'Not measured. The app assumes an average stride, which widens '
-                'every estimate.',
-        trailing: session.isCalibrated
-            ? null
-            : TextButton(
-                onPressed: widget.onRecalibrate,
-                child: const Text('Measure'),
-              ),
+        detail: 'Assumed, not measured — an average adult step. Distances '
+            'carry roughly a fifth of their value as error because of it, '
+            'which the confidence ring already shows. Direction is '
+            'unaffected, and meeting up resets the rest.',
       ),
       const Divider(),
       StatusRow(

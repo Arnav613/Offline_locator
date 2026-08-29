@@ -33,8 +33,9 @@ enum PermissionState {
 
 /// The permissions this app cannot work without, and their current state.
 class PermissionStatus {
-  /// Fine location. Needed for two unrelated reasons — the GNSS truth track and
-  /// the calibration walk, and on Android 11 and below, BLE scanning at all.
+  /// Fine location. Needed for two unrelated reasons — the satellite fallback
+  /// and the offline truth track, and on Android 11 and below, BLE scanning at
+  /// all.
   final PermissionState location;
 
   /// Scan, advertise and connect. A single state rather than three, because

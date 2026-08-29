@@ -242,8 +242,12 @@ enum UserAction {
   /// Session created or joined; establishes the shared origin.
   sessionStart,
 
-  /// The outdoor calibration walk finished: shared origin, common heading
-  /// reference and per-user step length are all now known.
+  /// The outdoor calibration walk finished.
+  ///
+  /// Nothing in the app fires this any more — the walk was removed, and step
+  /// length is the population default for everyone. It is kept because it
+  /// appears in logs recorded before that, and an action the replayer cannot
+  /// decode is a log it cannot open at all.
   calibrationComplete,
 
   /// "We're together" — the strongest correction available. Relative position

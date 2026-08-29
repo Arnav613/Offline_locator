@@ -6,90 +6,14 @@ import '../ble/ephemeral_id.dart';
 import '../core/engine_config.dart';
 import '../core/fusion/ble_range.dart';
 import '../core/fusion/fusion_config.dart';
-import '../core/pdr/pdr_config.dart';
 import '../platform/log_store.dart';
-
-/// What the outdoor calibration walk solved, for this user, on this phone.
-///
-/// Kept separately from the pairing itself because the two have different
-/// lifetimes: the shared key is good for one night, whereas a person's stride
-/// is theirs, and re-solving it from scratch every session would throw away the
-/// one measurement that is expensive to make and cheap to keep.
-class StepCalibration {
-  /// Weinberg gain in `L = k * (a_max - a_min)^(1/4)`, solved against
-  /// GPS-measured ground distance.
-  final double weinbergK;
-
-  /// One-sigma error on [weinbergK], as a fraction of it.
-  final double gainSigma;
-
-  /// Ground actually covered on the walk this was solved from, metres.
-  ///
-  /// Recorded because it is what makes the number believable or not. A gain
-  /// solved over 40 m of walking is arithmetic, not calibration, and the UI has
-  /// to be able to say which one it is holding.
-  final double distanceM;
-
-  /// Circular mean of `estimator heading - GPS course`, radians, or null if the
-  /// walk never moved fast enough for a course to mean anything.
-  ///
-  /// Not applied to anything. It is the carry angle plus the frame's arbitrary
-  /// yaw origin added together, and this phase has no way to separate them — see
-  /// the misalignment notes in `HANDOFF.md`. Stored so a later session can
-  /// compare against it rather than start from nothing.
-  final double? courseOffsetRad;
-
-  /// Wall clock, and legitimately so — see [PairedSession.pairedAt].
-  final DateTime measuredAt;
-
-  const StepCalibration({
-    required this.weinbergK,
-    required this.gainSigma,
-    required this.distanceM,
-    required this.measuredAt,
-    this.courseOffsetRad,
-  });
-
-  /// Whether the walk covered enough ground for the gain to be worth trusting.
-  ///
-  /// 150 m is the point below which GPS's own few-metre error stops being small
-  /// against the distance being divided by it. Below it the number is still
-  /// stored — it is a real measurement and the next walk can be compared with
-  /// it — but it is not applied, and the UI says the walk was too short.
-  static const double minUsefulDistanceM = 150.0;
-
-  bool get isUsable => distanceM >= minUsefulDistanceM;
-
-  Map<String, dynamic> toJson() => {
-        'k': weinbergK,
-        'sigma': gainSigma,
-        'distanceM': distanceM,
-        if (courseOffsetRad != null) 'courseOffsetRad': courseOffsetRad,
-        'measuredAtMs': measuredAt.millisecondsSinceEpoch,
-      };
-
-  static StepCalibration fromJson(Map<String, dynamic> j) => StepCalibration(
-        weinbergK: (j['k'] as num).toDouble(),
-        gainSigma: (j['sigma'] as num).toDouble(),
-        distanceM: (j['distanceM'] as num).toDouble(),
-        courseOffsetRad: (j['courseOffsetRad'] as num?)?.toDouble(),
-        measuredAt:
-            DateTime.fromMillisecondsSinceEpoch(j['measuredAtMs'] as int),
-      );
-
-  @override
-  String toString() => 'StepCalibration(k=${weinbergK.toStringAsFixed(3)}, '
-      'over ${distanceM.toStringAsFixed(0)}m)';
-}
-
 
 /// What this pair of phones' radios do at arm's length.
 ///
-/// Kept with the pairing rather than with the phone, unlike [StepCalibration],
-/// because it describes the *pair*: it folds both antennas, both transmit powers
-/// and both cases into one number, and carrying it over to a different peer
-/// would be carrying over the wrong half of it. A stride belongs to a person; a
-/// reference level belongs to a couple of handsets facing each other.
+/// Kept with the pairing rather than with the phone, because it describes the
+/// *pair*: it folds both antennas, both transmit powers and both cases into one
+/// number, and carrying it over to a different peer would be carrying over the
+/// wrong half of it.
 ///
 /// Learned rather than configured because there is nothing to configure it from.
 /// The reference varies by 10-15 dB across handsets, which through the path-loss
@@ -254,9 +178,6 @@ class PairedSession {
   /// no expiry makes that scrub more important, not less.
   final Duration? lifetime;
 
-  /// This phone's own step-length calibration, if a walk has solved one.
-  final StepCalibration? calibration;
-
   /// What these two radios do at arm's length, learned from confirmed meetups.
   final BleRangeCalibration? bleCalibration;
 
@@ -265,7 +186,6 @@ class PairedSession {
     required this.pairedAt,
     this.peerName = 'your friend',
     this.lifetime,
-    this.calibration,
     this.bleCalibration,
   });
 
@@ -292,33 +212,24 @@ class PairedSession {
     return left.isNegative ? Duration.zero : left;
   }
 
-  /// Whether the calibration walk has produced a gain worth applying.
-  bool get isCalibrated => calibration?.isUsable ?? false;
-
   /// The engine configuration this session should run with.
   ///
-  /// Only the fields the calibration actually solved are named; everything else
-  /// falls through to the defaults in [EngineConfig], [PdrConfig] and
-  /// [StepLengthConfig]. That is deliberate — the alternative is a copy that
-  /// enumerates every tunable, which silently pins whatever the values were on
-  /// the day it was written and stops tracking the config file it came from.
+  /// Only the fields the pair actually learned are named; everything else falls
+  /// through to the defaults in [EngineConfig] and [FusionConfig]. That is
+  /// deliberate — the alternative is a copy that enumerates every tunable, which
+  /// silently pins whatever the values were on the day it was written and stops
+  /// tracking the config file it came from.
+  ///
+  /// Step length is no longer among them. It is the `StepLengthConfig`
+  /// population default for everyone, which is what removing the outdoor walk
+  /// costs: distances carry the uncalibrated +-16% gain error rather than a
+  /// measured one. The estimator still reports that band honestly, so the
+  /// confidence cone is wider rather than wrong.
   EngineConfig engineConfig() {
-    final c = calibration;
     final b = bleCalibration;
-    if (c == null && b == null) return const EngineConfig();
+    if (b == null) return const EngineConfig();
     return EngineConfig(
-      pdr: c == null || !c.isUsable
-          ? const PdrConfig()
-          : PdrConfig(
-              stepLength: StepLengthConfig(
-                weinbergK: c.weinbergK,
-                // The measured spread, not the uncalibrated guess. This is what
-                // narrows the confidence cone after a good walk, and widening it
-                // back out would make the calibration invisible to the user.
-                gainSigma: c.gainSigma,
-              ),
-            ),
-      fusion: b == null || !b.isUsable
+      fusion: !b.isUsable
           ? const FusionConfig()
           : FusionConfig(
               bleRange: BleRangeConfig(
@@ -338,7 +249,6 @@ class PairedSession {
     String? peerName,
     Duration? lifetime,
     bool clearLifetime = false,
-    StepCalibration? calibration,
     BleRangeCalibration? bleCalibration,
   }) =>
       PairedSession(
@@ -346,7 +256,6 @@ class PairedSession {
         pairedAt: pairedAt,
         peerName: peerName ?? this.peerName,
         lifetime: clearLifetime ? null : (lifetime ?? this.lifetime),
-        calibration: calibration ?? this.calibration,
         bleCalibration: bleCalibration ?? this.bleCalibration,
       );
 
@@ -359,7 +268,6 @@ class PairedSession {
         // sentinel. A reader that does not find the key gets null from the
         // cast, which is the same answer by a shorter route.
         if (lifetime != null) 'lifetimeMs': lifetime!.inMilliseconds,
-        if (calibration != null) 'calibration': calibration!.toJson(),
         if (bleCalibration != null) 'bleCalibration': bleCalibration!.toJson(),
       };
 
@@ -372,10 +280,10 @@ class PairedSession {
         // exactly the pairings this change exists to keep — so the stored value
         // is deliberately ignored and every session read back is permanent.
         lifetime: null,
-        calibration: j['calibration'] == null
-            ? null
-            : StepCalibration.fromJson(
-                (j['calibration'] as Map).cast<String, dynamic>()),
+        // A file written while the outdoor calibration walk still existed
+        // carries a solved gain under 'calibration'. It is deliberately not
+        // read back: the walk is gone, and a stride solved by a feature the app
+        // no longer has is a number nobody can re-measure or explain.
         // Absent from every session file written before this existed, which is
         // why it is read with a null guard rather than a schema bump: an old
         // pairing should keep working and simply learn its reference again.
@@ -389,7 +297,7 @@ class PairedSession {
   /// that has left the device.
   @override
   String toString() => 'PairedSession($peerName, '
-      'expires ${expiresAt ?? 'never'}, calibrated: $isCalibrated)';
+      'expires ${expiresAt ?? 'never'})';
 }
 
 /// Where the pairing lives between launches.

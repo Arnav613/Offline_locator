@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 
 import '../session/app_settings.dart';
 import '../session/paired_session.dart';
-import 'calibration/calibration_screen.dart';
 import 'design/design.dart';
 import 'home/home_screen.dart';
 import 'onboarding/onboarding_screen.dart';
@@ -30,10 +29,6 @@ enum _Stage {
 
   onboarding,
   pairing,
-
-  /// The stride walk. Reachable both as part of first-run setup and from the
-  /// hub, which is why [_FlowState._calibrationReturnsHome] exists.
-  calibrating,
 
   /// The session hub. The launch destination whenever a pairing exists.
   home,
@@ -90,9 +85,9 @@ class _RootState extends State<_Root> {
       // screen is both hostile and conspicuous.
       //
       // What has changed is that dark is now a default rather than the only
-      // option. The setup half of the app — onboarding, pairing, the
-      // calibration walk — happens in daylight before the night it was built
-      // for, and there is no reason that has to be done on a black screen.
+      // option. The setup half of the app — onboarding and pairing — happens
+      // in daylight before the night it was built for, and there is no reason
+      // that has to be done on a black screen.
       themeMode: _settings.themeMode,
       theme: AppTheme.light(),
       darkTheme: AppTheme.dark(),
@@ -116,16 +111,6 @@ class _FlowState extends State<_Flow> {
 
   _Stage _stage = _Stage.loading;
   PairedSession? _session;
-
-  /// Where the calibration walk goes when it finishes.
-  ///
-  /// It is reached from two places with different meanings. During first-run
-  /// setup it is the last step before the app is usable, and finishing it
-  /// should land on the hub. Re-run later from the hub it is an errand, and
-  /// finishing it should return to where it was started from — which happens to
-  /// be the same screen, but the distinction matters if that ever stops being
-  /// true.
-  bool _calibrationFromHome = false;
 
   @override
   void initState() {
@@ -165,21 +150,10 @@ class _FlowState extends State<_Flow> {
     if (!mounted) return;
     setState(() {
       _session = session;
-      _calibrationFromHome = false;
-      _stage = _Stage.calibrating;
-    });
-  }
-
-  Future<void> _onCalibrated(PairedSession session) async {
-    // Saved whether or not a gain was solved. A skipped calibration is a real
-    // outcome and the session is still valid without one — it simply runs on an
-    // assumed stride, with the wider confidence band that implies.
-    await _store.save(session);
-    if (!mounted) return;
-    setState(() {
-      _session = session;
+      // Straight to the hub. Pairing used to hand off to an outdoor walk that
+      // measured the user's stride before the app was usable; that walk is
+      // gone, and with it the only step between pairing and a working app.
       _stage = _Stage.home;
-      _calibrationFromHome = false;
     });
   }
 
@@ -217,11 +191,6 @@ class _FlowState extends State<_Flow> {
           case _Stage.radar:
           case _Stage.settings:
             setState(() => _stage = _Stage.home);
-          case _Stage.calibrating when _calibrationFromHome:
-            setState(() {
-              _stage = _Stage.home;
-              _calibrationFromHome = false;
-            });
           case _:
             break;
         }
@@ -243,18 +212,10 @@ class _FlowState extends State<_Flow> {
         ),
       _Stage.pairing =>
         PairScreen(onPaired: _onPaired, userName: widget.settings.userName),
-      _Stage.calibrating => CalibrationScreen(
-          session: _session!,
-          onDone: _onCalibrated,
-        ),
       _Stage.home => HomeScreen(
           session: _session!,
           settings: widget.settings,
           onStart: () => setState(() => _stage = _Stage.radar),
-          onRecalibrate: () => setState(() {
-            _calibrationFromHome = true;
-            _stage = _Stage.calibrating;
-          }),
           onOpenSettings: () => setState(() => _stage = _Stage.settings),
           onEndSession: _onEnd,
         ),

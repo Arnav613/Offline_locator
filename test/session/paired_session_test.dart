@@ -21,7 +21,6 @@ void main() {
   PairedSession session({
     DateTime? pairedAt,
     Duration? lifetime,
-    StepCalibration? calibration,
     BleRangeCalibration? bleCalibration,
   }) =>
       PairedSession(
@@ -29,7 +28,6 @@ void main() {
         pairedAt: pairedAt ?? DateTime(2026, 8, 2, 21),
         peerName: 'Arnav',
         lifetime: lifetime,
-        calibration: calibration,
         bleCalibration: bleCalibration,
       );
 
@@ -42,16 +40,8 @@ void main() {
       );
 
   group('PairedSession', () {
-    test('round-trips through JSON with its calibration', () {
-      final original = session(
-        calibration: StepCalibration(
-          weinbergK: 0.61,
-          gainSigma: 0.04,
-          distanceM: 420,
-          courseOffsetRad: 0.25,
-          measuredAt: DateTime(2026, 8, 2, 20, 30),
-        ),
-      );
+    test('round-trips through JSON', () {
+      final original = session();
 
       final restored = PairedSession.fromJson(original.toJson());
 
@@ -59,15 +49,29 @@ void main() {
       expect(restored.peerName, 'Arnav');
       expect(restored.pairedAt, original.pairedAt);
       expect(restored.lifetime, original.lifetime);
-      expect(restored.calibration!.weinbergK, closeTo(0.61, 1e-9));
-      expect(restored.calibration!.distanceM, closeTo(420, 1e-9));
-      expect(restored.calibration!.courseOffsetRad, closeTo(0.25, 1e-9));
     });
 
-    test('round-trips with no calibration at all', () {
-      final restored = PairedSession.fromJson(session().toJson());
-      expect(restored.calibration, isNull);
-      expect(restored.isCalibrated, isFalse);
+    test('ignores a stride solved by the calibration walk that no longer exists',
+        () {
+      // Written by a build that still had the outdoor walk. The walk is gone,
+      // so the gain it solved is a number nobody can re-measure or explain, and
+      // silently running on it would make two phones on the same version behave
+      // differently for a reason neither user could see.
+      final legacy = session().toJson()
+        ..['calibration'] = {
+          'k': 0.61,
+          'sigma': 0.04,
+          'distanceM': 420.0,
+          'measuredAtMs': DateTime(2026, 8, 2, 20).millisecondsSinceEpoch,
+        };
+
+      final restored = PairedSession.fromJson(legacy);
+
+      expect(
+        restored.engineConfig().pdr.stepLength.weinbergK,
+        const StepLengthConfig().weinbergK,
+        reason: 'the population default, not the stored measurement',
+      );
     });
 
     test('expires after its lifetime, on the wall clock', () {
@@ -123,69 +127,29 @@ void main() {
   });
 
   group('engineConfig', () {
-    test('applies a calibrated gain and its narrower band', () {
-      final s = session(
-        calibration: StepCalibration(
-          weinbergK: 0.61,
-          gainSigma: 0.04,
-          distanceM: 400,
-          measuredAt: DateTime(2026, 8, 2),
-        ),
-      );
+    test('every session runs on the assumed stride', () {
+      // The only state there is, now that the outdoor walk is gone. It is not a
+      // fallback for a measurement that failed — there is no measurement to
+      // fail — so the wide uncalibrated band is the honest one and nothing may
+      // narrow it.
+      const defaults = StepLengthConfig();
+      final tuned = session().engineConfig().pdr.stepLength;
 
-      final config = s.engineConfig();
-
-      expect(config.pdr.stepLength.weinbergK, closeTo(0.61, 1e-9));
-      expect(config.pdr.stepLength.gainSigma, closeTo(0.04, 1e-9));
+      expect(tuned.weinbergK, defaults.weinbergK);
+      expect(tuned.gainSigma, defaults.gainSigma);
     });
 
     test('leaves every other tunable at its default', () {
       // The alternative — a copy that enumerates every field — silently pins
       // whatever the values were the day it was written, and stops tracking the
       // config file it came from.
-      final s = session(
-        calibration: StepCalibration(
-          weinbergK: 0.61,
-          gainSigma: 0.04,
-          distanceM: 400,
-          measuredAt: DateTime(2026, 8, 2),
-        ),
-      );
-
       const defaults = StepLengthConfig();
-      final tuned = s.engineConfig().pdr.stepLength;
+      final tuned = session(bleCalibration: ble(-48)).engineConfig().pdr.stepLength;
 
       expect(tuned.minStepM, defaults.minStepM);
       expect(tuned.maxStepM, defaults.maxStepM);
       expect(tuned.defaultStepM, defaults.defaultStepM);
       expect(tuned.relativeSigma, defaults.relativeSigma);
-    });
-
-    test('ignores a gain solved over too little ground', () {
-      // A gain fitted over 40 m is arithmetic on GPS noise. Storing it is fine
-      // — the next walk can be compared against it — but applying it would let
-      // a bad number scale every step of the night.
-      final s = session(
-        calibration: StepCalibration(
-          weinbergK: 0.90,
-          gainSigma: 0.04,
-          distanceM: 40,
-          measuredAt: DateTime(2026, 8, 2),
-        ),
-      );
-
-      expect(s.isCalibrated, isFalse);
-      expect(
-        s.engineConfig().pdr.stepLength.weinbergK,
-        const StepLengthConfig().weinbergK,
-      );
-    });
-
-    test('an uncalibrated session keeps the wide uncalibrated band', () {
-      const defaults = StepLengthConfig();
-      final config = session().engineConfig();
-      expect(config.pdr.stepLength.weinbergK, defaults.weinbergK);
-      expect(config.pdr.stepLength.gainSigma, defaults.gainSigma);
     });
   });
 
@@ -250,21 +214,6 @@ void main() {
       expect(await store.load(), isNull);
     });
 
-    test('a saved calibration survives a reload', () async {
-      await store.save(session(
-        calibration: StepCalibration(
-          weinbergK: 0.61,
-          gainSigma: 0.04,
-          distanceM: 400,
-          measuredAt: DateTime(2026, 8, 2, 20),
-        ),
-      ));
-
-      final loaded = await store.load(now: DateTime(2026, 8, 2, 22));
-
-      expect(loaded!.isCalibrated, isTrue);
-      expect(loaded.engineConfig().pdr.stepLength.weinbergK, closeTo(0.61, 1e-9));
-    });
   });
 
   group('BleRangeCalibration', () {
@@ -318,18 +267,11 @@ void main() {
               'not that the radio is repeatable');
     });
 
-    test('does not disturb the step calibration alongside it', () {
-      final both = session(
-        calibration: StepCalibration(
-          weinbergK: 0.61,
-          gainSigma: 0.04,
-          distanceM: 420,
-          measuredAt: DateTime(2026, 8, 2, 20),
-        ),
-        bleCalibration: ble(-48),
-      );
+    test('leaves the assumed stride alone', () {
+      final both = session(bleCalibration: ble(-48));
       final config = both.engineConfig();
-      expect(config.pdr.stepLength.weinbergK, 0.61);
+      expect(config.pdr.stepLength.weinbergK,
+          const StepLengthConfig().weinbergK);
       expect(config.fusion.bleRange.refRssiDbm, -48.0);
     });
   });

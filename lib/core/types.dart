@@ -133,8 +133,8 @@ class Quat {
   int get hashCode => Object.hash(w, x, y, z);
 }
 
-/// A 2D position in a session-local frame: metres east/north of the shared origin
-/// established during the outdoor calibration walk.
+/// A 2D position in a session-local frame: metres east/north of the shared
+/// origin, which is fixed by the pair's most recent rendezvous.
 ///
 /// "North" here means the calibrated common reference the two phones agreed on,
 /// not necessarily true north. Only the agreement matters.

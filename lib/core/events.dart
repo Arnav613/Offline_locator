@@ -178,9 +178,10 @@ class AttitudeEvent extends Event {
       );
 }
 
-/// GNSS fix. Only expected outdoors during the calibration walk, where it fixes
-/// the shared origin, solves each phone's heading offset against a common
-/// reference, and calibrates the user's step length against measured distance.
+/// GNSS fix. Only expected outdoors, where it feeds the satellite fallback and
+/// the offline truth track. It used to also drive the calibration walk that
+/// solved step length; that walk is gone, and nothing measured here reaches the
+/// estimator — see [GpsTruth], which is a sink by design.
 class GpsEvent extends Event {
   static const tag = 'gps';
 

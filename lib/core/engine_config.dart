@@ -59,8 +59,9 @@ class EngineConfig {
   // --- Magnetic anomaly gate ------------------------------------------------
 
   /// Expected local field magnitude in microtesla. Earth's field runs roughly
-  /// 25-65 uT by latitude; this is refined during the outdoor calibration walk,
-  /// where the magnetometer is still trustworthy.
+  /// 25-65 uT by latitude. It used to be refined during the outdoor
+  /// calibration walk, where the magnetometer is still trustworthy; that walk
+  /// is gone, so this is the configured value and nothing narrows it.
   final double expectedFieldMagnitudeUt;
 
   /// A sample is rejected if its magnitude deviates from expected by more than
