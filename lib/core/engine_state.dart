@@ -267,9 +267,6 @@ class EngineState {
   /// [bleRangeM] exists at all.
   final double? bleRssiSpreadDb;
 
-  /// Whether a walk-together window is currently open.
-  final bool walkingTogether;
-
   /// Whether the pair have established a shared north by aligning their phones.
   ///
   /// Until they have, there is no common frame and the direction to the peer is
@@ -380,7 +377,6 @@ class EngineState {
     this.bleRangeSigmaM,
     this.bleRssiSmoothed,
     this.bleRssiSpreadDb,
-    this.walkingTogether = false,
     this.aligned = false,
     this.lastFusionUpdate,
     this.syncNudge = false,
@@ -530,7 +526,6 @@ class EngineState {
     double? bleRangeSigmaM,
     double? bleRssiSmoothed,
     double? bleRssiSpreadDb,
-    bool? walkingTogether,
     bool? aligned,
     FusionUpdate? lastFusionUpdate,
     bool? syncNudge,
@@ -592,7 +587,6 @@ class EngineState {
         bleRangeSigmaM: bleRangeSigmaM ?? this.bleRangeSigmaM,
         bleRssiSmoothed: bleRssiSmoothed ?? this.bleRssiSmoothed,
         bleRssiSpreadDb: bleRssiSpreadDb ?? this.bleRssiSpreadDb,
-        walkingTogether: walkingTogether ?? this.walkingTogether,
         aligned: aligned ?? this.aligned,
         lastFusionUpdate: lastFusionUpdate ?? this.lastFusionUpdate,
         syncNudge: syncNudge ?? this.syncNudge,
@@ -666,11 +660,6 @@ class EngineStats {
   /// zero is a session where the estimate has been running open-loop all night.
   final int rendezvousResets;
 
-  /// Walk-together windows that actually produced a frame-offset fix. Windows
-  /// refused for covering too little ground are not counted, which is the point:
-  /// this is corrections applied, not buttons pressed.
-  final int walkTogetherFixes;
-
   /// Signal-strength readings the filter actually accepted.
   ///
   /// Worth reading against the session length rather than in isolation. A
@@ -718,7 +707,6 @@ class EngineStats {
     this.outOfOrderEvents = 0,
     this.largestImuGap = 0,
     this.rendezvousResets = 0,
-    this.walkTogetherFixes = 0,
     this.bleRangeUpdates = 0,
     this.autoTogetherResets = 0,
     this.satelliteVetoes = 0,
@@ -745,7 +733,6 @@ class EngineStats {
         'ooo': outOfOrderEvents,
         'imuGapUs': largestImuGap,
         'rdv': rendezvousResets,
-        'walkTogether': walkTogetherFixes,
         'peerGaps': peerDiscontinuities,
         'bleRange': bleRangeUpdates,
         'autoTogether': autoTogetherResets,

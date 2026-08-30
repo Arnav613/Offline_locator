@@ -201,7 +201,7 @@ void _printRelative(EngineState state) {
       '+-${(state.frameOffsetSigmaRad * 180 / math.pi).toStringAsFixed(1)}'
       '${state.frameOffsetSigmaRad < 0.6 ? "" : "  (too wide to point with)"}');
   print('  corrections ${state.stats.rendezvousResets} rendezvous, '
-      '${state.stats.walkTogetherFixes} walk-together');
+      );
   final since = state.timeSinceRendezvous;
   print('  last reset  ${since == null ? "never" : _fmtDuration(since)} ago');
   if (state.stats.peerDiscontinuities > 0) {
@@ -379,7 +379,6 @@ Future<void> _writeCsv(String path, List<EngineSnapshot> snapshots) async {
       (st.frameOffsetRad * 180 / math.pi).toStringAsFixed(2),
       _finite(st.frameOffsetSigmaRad * 180 / math.pi),
       st.stats.rendezvousResets,
-      st.stats.walkTogetherFixes,
       st.stats.magAcceptRate?.toStringAsFixed(4) ?? '',
       // The fit as it stood at this point in the walk, so the error curve can be
       // read against everything else in the row. It is re-solved from scratch as

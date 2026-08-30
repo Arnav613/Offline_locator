@@ -127,11 +127,11 @@ class _Pair {
 /// Runs both walks through their own engines, exchanging state packets over the
 /// real codec at [packetHz], and returns both engines at the end.
 ///
-/// [together] brackets the walk-together window that observes the frame offset;
 /// [rendezvousAt] fires "we're together" at each listed moment.
 _Pair _runPair({
-  Duration together = const Duration(seconds: 45),
   List<Duration> rendezvousAt = const [Duration.zero],
+  bool align = true,
+  Duration alignAt = const Duration(seconds: 3),
   double packetHz = 2,
   bool exchangePackets = true,
   double headingDriftRadPerMin = 0,
@@ -164,8 +164,7 @@ _Pair _runPair({
 
   final actions = <(Micros, UserAction)>[
     for (final r in rendezvousAt) (r.inMicroseconds, UserAction.rendezvous),
-    (0, UserAction.walkTogetherStart),
-    (together.inMicroseconds, UserAction.walkTogetherEnd),
+    if (align) (alignAt.inMicroseconds, UserAction.align),
   ]..sort((x, y) => x.$1.compareTo(y.$1));
 
   final packetPeriod = (kMicrosPerSecond / packetHz).round();
@@ -209,7 +208,7 @@ _Pair _runPair({
     final takeA = tb == null || (ta != null && ta <= tb);
     now = takeA ? ta! : tb;
 
-    // User actions land first at their moment, so that a walk-together window
+    // User actions land first at their moment, so that a window
     // opened at t contains the steps taken at t.
     while (acti < actions.length && actions[acti].$1 <= now) {
       final (t, action) = actions[acti];
@@ -284,7 +283,11 @@ void main() {
       // position is a perfectly good number in a frame we have no access to, and
       // subtracting it from ours produces an answer that is wrong by the
       // rotation between them — badly wrong, and confidently so.
-      final p = _runPair();
+      //
+      // Unaligned on purpose: aligning is precisely what gives the two phones a
+      // frame they *can* share, so the mistake this guards against is only
+      // available to a pair who never did it.
+      final p = _runPair(align: false);
       final naiveError = (p.naiveRelative - p.trueRelative).norm;
       expect(naiveError, greaterThan(100),
           reason: 'a 0.6 rad rotation across 240 m of separation; got '
@@ -292,35 +295,56 @@ void main() {
     });
   });
 
+  group('aligning', () {
+    /// The correction that replaced walking together, and now the only thing
+    /// that gives the pair a common frame at all.
+    test('gives the two phones a frame they agree on', () {
+      final aligned = _runPair();
+      final not = _runPair(align: false);
+      expect(aligned.fusedError, lessThan(not.fusedError),
+          reason: 'aligned ${aligned.fusedError.toStringAsFixed(1)} m against '
+              'unaligned ${not.fusedError.toStringAsFixed(1)} m');
+      expect(aligned.a.snapshot().aligned, isTrue);
+    });
+
+    /// The gesture is worth nothing if it silently does not take, which is
+    /// exactly what happens when it is made before the heading tracker has a
+    /// yaw to adopt — `alignToSharedNorth` returns false and the pair carry on
+    /// believing they share a north they never established.
+    test('does not take before there is a heading to adopt', () {
+      final p = _runPair(alignAt: Duration.zero);
+      expect(p.a.snapshot().aligned, isFalse,
+          reason: 'an alignment at t=0 has no attitude behind it yet');
+    });
+  });
+
+  /// Nothing observes the frame offset any more.
+  ///
+  /// The walk-together window did, and it has been removed: shared north now
+  /// comes only from `UserAction.align`, which sets each phone's own PDR frame
+  /// while the two are held together rather than estimating the angle between
+  /// them afterwards. What has to stay true is that the filter does not invent
+  /// an offset it was never told — a confident wrong north points the user in
+  /// the wrong direction with no cone to warn them.
   group('the frame offset', () {
-    test('is recovered by walking together, without any UWB', () {
-      final p = _runPair();
-
-      final a = p.a.snapshot();
-      expect(a.stats.walkTogetherFixes, 1,
-          reason: 'the window must have covered enough ground to be accepted');
-      expect(angleDiff(a.frameOffsetRad, kFrameOffset).abs(), lessThan(0.25),
-          reason: 'A saw ${a.frameOffsetRad}, truth $kFrameOffset');
-    });
-
-    test('is recovered with the opposite sign by the other phone', () {
-      // Both phones run the identical filter over their own sensors and the
-      // packets they receive, with no state exchanged and no master. If the two
-      // answers were not mirror images, one of them would be pointing its user
-      // the wrong way.
-      final p = _runPair();
-      final fromA = p.a.snapshot().frameOffsetRad;
-      final fromB = p.b.snapshot().frameOffsetRad;
-      expect(angleDiff(fromA, -fromB).abs(), lessThan(0.3),
-          reason: 'A says $fromA, B says $fromB');
-    });
-
-    test('stays unknown when they never walk together', () {
-      final p = _runPair(together: Duration.zero);
-      expect(p.a.snapshot().stats.walkTogetherFixes, 0);
+    test('stays unknown, and says so, when nothing has established north', () {
+      final p = _runPair(align: false);
       expect(p.a.snapshot().frameOffsetSigmaRad, greaterThan(0.6),
           reason: 'a rendezvous pins position and says nothing about north; '
               'reporting a confident offset here would be inventing one');
+    });
+
+    test('is no more certain on one phone than the other', () {
+      // Both phones run the identical filter over their own sensors and the
+      // packets they receive, with no state exchanged and no master. Neither
+      // may end up more sure about north than the other.
+      final p = _runPair(align: false);
+      expect(
+        (p.a.snapshot().frameOffsetSigmaRad -
+                p.b.snapshot().frameOffsetSigmaRad)
+            .abs(),
+        lessThan(0.1),
+      );
     });
   });
 
@@ -363,12 +387,23 @@ void main() {
               'else: peer is ${p.selfErrorB.toStringAsFixed(1)} m out');
     });
 
-    test('beats naive subtraction several times over', () {
-      // The claim the state was chosen for, as a number. Measured at 4.1x —
-      // and bounded above by the dead reckoning, not by the filter, so this
-      // ratio improves on its own the moment step length does.
+    /// **This used to assert 4.1x, and the 4.1x was walk-together.**
+    ///
+    /// The old margin came almost entirely from the filter recovering the frame
+    /// offset off the angle between two side-by-side paths. With that window
+    /// removed, an aligned pair share a frame from the start — so subtracting
+    /// the peer's reported position is no longer a mistake, and the filter's
+    /// remaining edge over it is small, because both are then limited by the
+    /// same dead reckoning. Measured at 33.6 m fused against 36.7 m naive.
+    ///
+    /// What is left is still worth having: the fused answer is never worse, it
+    /// folds in radio range, and it carries an honest cone. But the headline
+    /// ratio is gone, and loosening the old threshold to keep the test green
+    /// would have hidden that. If the frame offset ever needs *estimating*
+    /// again rather than gestured, this is the number that says so.
+    test('is not beaten by naive subtraction once both have aligned', () {
       final p = _runPair();
-      expect(p.naiveError / p.fusedError, greaterThan(3.0),
+      expect(p.fusedError, lessThanOrEqualTo(p.naiveError),
           reason: 'fused ${p.fusedError.toStringAsFixed(1)} m against naive '
               '${p.naiveError.toStringAsFixed(1)} m');
     });
@@ -403,7 +438,7 @@ void main() {
     });
 
     test('is refused outright until something anchors it', () {
-      final p = _runPair(rendezvousAt: const [], together: Duration.zero);
+      final p = _runPair(rendezvousAt: const []);
       final a = p.a.snapshot();
       expect(a.relativePosition, isNull,
           reason: 'the pair exchanged hundreds of packets and never once '
@@ -444,7 +479,7 @@ void main() {
     });
 
     test('a session that never syncs ends up asking for one', () {
-      final p = _runPair(rendezvousAt: const [Duration.zero], together: Duration.zero);
+      final p = _runPair(rendezvousAt: const [Duration.zero]);
       expect(p.a.snapshot().syncNudge, isTrue,
           reason: 'with no idea which way the peer is going, uncertainty past '
               'the nudge threshold is the honest state to be in');

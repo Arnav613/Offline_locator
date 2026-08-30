@@ -21,6 +21,18 @@ Vec2 _leg(double bearing, double length) =>
 Vec2 _asPeerRecordedIt(Vec2 inOurFrame, double theta) =>
     inOurFrame.rotated(-theta);
 
+/// Pins the frame offset the way the app does: the pair hold their phones the
+/// same way and tap "Aligned", which sets theta and its confidence outright.
+///
+/// [theta] is then dialled in by rotating the pinned frame, so a test can work
+/// against a known non-zero offset without every convention looking identical
+/// at zero. This replaces the walk-together window these tests used to pin
+/// theta with, which has been removed — see `UserAction.walkTogetherStart`.
+void _pinFrameOffset(RelativeEkf f, double theta, {double sigmaRad = 0.02}) {
+  f.applyFrameAlignment(sigmaRad);
+  if (theta != 0) f.rotateFrameOffset(theta);
+}
+
 void main() {
   group('the prior', () {
     test('reports no anchor and an unusable sigma before any measurement', () {
@@ -72,12 +84,7 @@ void main() {
       f.updateRendezvous(0);
       // Force a known offset by observing it, so the rotation is not applied
       // against a theta of zero where every convention looks the same.
-      f.updateWalkTogether(
-        _sec(10),
-        selfDelta: _leg(0, 20),
-        peerDelta: _asPeerRecordedIt(_leg(0, 20), 0.5),
-        headingSigmaRad: 0.01,
-      );
+      _pinFrameOffset(f, 0.5, sigmaRad: 0.01);
       expect(f.frameOffsetRad, closeTo(0.5, 0.02));
 
       final before = f.relativePosition;
@@ -98,12 +105,7 @@ void main() {
       // correct filter behaviour and is asserted separately below.
       double addedVariance(double dt) {
         final f = RelativeEkf();
-        f.updateWalkTogether(
-          0,
-          selfDelta: _leg(0, 20),
-          peerDelta: _leg(0, 20),
-          headingSigmaRad: 0.001,
-        );
+        _pinFrameOffset(f, 0, sigmaRad: 0.001);
         f.updateRendezvous(0);
         final before = f.positionSigmaM;
         f.predictPeer(_leg(0, 5), sigmaM: 0.2, dtSeconds: dt);
@@ -123,12 +125,7 @@ void main() {
       // prompted to walk together after they meet: until theta is known, every
       // metre the peer covers is a metre applied in an uncertain direction.
       final known = RelativeEkf();
-      known.updateWalkTogether(
-        0,
-        selfDelta: _leg(0, 20),
-        peerDelta: _leg(0, 20),
-        headingSigmaRad: 0.02,
-      );
+      _pinFrameOffset(known, 0);
       known.updateRendezvous(0);
       known.predictPeer(_leg(0, 30), sigmaM: 0.5);
 
@@ -227,55 +224,6 @@ void main() {
       expect(f.frameOffsetRad, closeTo(theta, 0.05));
       expect(f.frameOffsetSigmaRad, lessThan(0.15));
       expect(f.frameOffsetConfident, isTrue);
-    });
-  });
-
-  group('walking together', () {
-    test('reads the frame offset off the angle between the two paths', () {
-      for (final theta in [0.0, 0.4, -0.9, 2.5, -2.9]) {
-        final f = RelativeEkf();
-        f.updateRendezvous(0);
-        final ok = f.updateWalkTogether(
-          _sec(30),
-          selfDelta: _leg(0.7, 25),
-          peerDelta: _asPeerRecordedIt(_leg(0.7, 25), theta),
-          headingSigmaRad: 0.02,
-        );
-        expect(ok, isTrue);
-        expect(angleDiff(f.frameOffsetRad, theta).abs(), lessThan(0.02),
-            reason: 'theta = $theta');
-      }
-    });
-
-    test('refuses a window where nobody covered any ground', () {
-      final f = RelativeEkf();
-      f.updateRendezvous(0);
-      final before = f.frameOffsetRad;
-
-      final ok = f.updateWalkTogether(
-        _sec(30),
-        selfDelta: _leg(0.7, 1.0),
-        peerDelta: _leg(2.0, 1.0),
-      );
-
-      expect(ok, isFalse);
-      expect(f.frameOffsetRad, before,
-          reason: 'the angle between two short vectors is the angle between '
-              'their errors, and it would arrive with the tight sigma of a '
-              'deliberate measurement attached');
-      expect(f.walkTogetherCount, 0);
-    });
-
-    test('tightens the frame offset from nothing to usable in one window', () {
-      final f = RelativeEkf();
-      expect(f.frameOffsetConfident, isFalse);
-      f.updateWalkTogether(
-        _sec(30),
-        selfDelta: _leg(0, 20),
-        peerDelta: _asPeerRecordedIt(_leg(0, 20), 1.1),
-      );
-      expect(f.frameOffsetConfident, isTrue);
-      expect(f.anchored, isTrue);
     });
   });
 
@@ -455,12 +403,7 @@ void main() {
   group('frame drift', () {
     test('widens the frame offset with elapsed time and nothing else', () {
       final f = RelativeEkf();
-      f.updateWalkTogether(
-        0,
-        selfDelta: _leg(0, 20),
-        peerDelta: _leg(0, 20),
-        headingSigmaRad: 0.05,
-      );
+      _pinFrameOffset(f, 0, sigmaRad: 0.05);
       final tight = f.frameOffsetSigmaRad;
       final position = f.positionSigmaM;
 

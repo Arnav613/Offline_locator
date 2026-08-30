@@ -230,9 +230,6 @@ class PeerTrack {
   /// half a second later would have the two displacement vectors spanning
   /// different intervals, and the angle between them — which is the entire
   /// measurement — would carry whatever the pair did in the gap.
-  bool _walkTogetherOpen = false;
-  Vec2? _walkTogetherSelfStart;
-  Vec2? _walkTogetherPeerStart;
   int _peerGpsFixes = 0;
   int _peerPackets = 0;
   int _uwbFixes = 0;
@@ -313,7 +310,6 @@ class PeerTrack {
       _applyPeerHop(previous, e.state);
     }
 
-    _latchWalkTogetherStart();
     updateRelativeAltitude();
     updateRendezvousDetector();
   }
@@ -571,57 +567,6 @@ class PeerTrack {
     if (smoothed == null) return;
     _calibrationObservationDbm = smoothed;
     _calibrationObservationTime = t;
-  }
-
-  /// Opens the window over which the two trajectories should be parallel.
-  ///
-  /// This exists because a rendezvous pins position and leaves rotation exactly
-  /// as uncertain as it found it — which is why the UI prompts "walk a few steps
-  /// together" straight after one. It is the only correction available to a
-  /// cross-platform pair that observes the frame offset at all, UWB being
-  /// same-platform only.
-  void beginWalkTogether() {
-    _walkTogetherOpen = true;
-    _walkTogetherSelfStart = null;
-    _walkTogetherPeerStart = null;
-    _latchWalkTogetherStart();
-  }
-
-  /// Pins both ends of the window, once, as soon as there is a peer packet to
-  /// pin the far end to.
-  ///
-  /// Deferring is the normal case rather than an edge case: a user taps "walk
-  /// together" whenever they like, and packets arrive at 1-2 Hz, so the window
-  /// usually opens between two of them. Waiting costs at most half a second of
-  /// the walk and keeps the two displacements measured over the same interval.
-  void _latchWalkTogetherStart() {
-    if (!_walkTogetherOpen || _walkTogetherSelfStart != null) return;
-    final peer = _peer;
-    if (peer == null) return;
-    _walkTogetherSelfStart = self.selfPosition;
-    _walkTogetherPeerStart = peer.position;
-  }
-
-  /// Closes the window and, if both phones actually covered ground, reads the
-  /// frame offset off the angle between the two paths.
-  void endWalkTogether(Micros t) {
-    final selfStart = _walkTogetherSelfStart;
-    final peerStart = _walkTogetherPeerStart;
-    final peerNow = _peer?.position;
-    _walkTogetherOpen = false;
-    _walkTogetherSelfStart = null;
-    _walkTogetherPeerStart = null;
-
-    if (selfStart == null || peerStart == null || peerNow == null) return;
-
-    final selfDelta = self.selfPosition - selfStart;
-    final peerDelta = peerNow - peerStart;
-    fusion.updateWalkTogether(
-      t,
-      selfDelta: selfDelta,
-      peerDelta: peerDelta,
-    );
-    stepsOnly.updateWalkTogether(t, selfDelta: selfDelta, peerDelta: peerDelta);
   }
 
   /// Relative altitude from the pressure difference, ~12 Pa per metre.
@@ -963,7 +908,6 @@ class PeerTrack {
   Micros? get lastRendezvous => _lastRendezvous;
   Micros? get lastAutoTogether => _lastAutoTogether;
   BleRange? get lastBleRange => _lastBleRange;
-  bool get walkTogetherOpen => _walkTogetherOpen;
   PeerGpsEvent? get lastPeerGps => _lastPeerGps;
 
   int get peerGpsFixes => _peerGpsFixes;

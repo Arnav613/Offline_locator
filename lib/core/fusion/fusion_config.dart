@@ -44,35 +44,6 @@ class FusionConfig {
   /// pre-Phase-3 placeholder in `Engine._applyRendezvous` already used.
   final double rendezvousSigmaM;
 
-  // --- Walking together -----------------------------------------------------
-
-  /// One-sigma on the relative position while the pair walk side by side.
-  ///
-  /// Looser than [rendezvousSigmaM] because side by side is a metre or two of
-  /// separation that varies as they walk, not a handshake.
-  final double walkTogetherSigmaM;
-
-  /// Net displacement each phone must have accumulated over the window before
-  /// the directions of the two paths are compared, metres.
-  ///
-  /// The update reads an *angle* between two displacement vectors, and the angle
-  /// between two short vectors is mostly the angle between their errors. At 5 m
-  /// with a per-step cross-track error of a few tens of centimetres the
-  /// direction is good to a few degrees; at 1 m it is not determined at all.
-  ///
-  /// STILL A GUESS in the sense that no two-phone walk has been recorded, but
-  /// the 5 m figure is not arbitrary — it is the distance at which the PDR
-  /// chain's own per-step heading sigma stops dominating the path direction.
-  final double walkTogetherMinDisplacementM;
-
-  /// One-sigma on the frame offset observed by one walk-together window.
-  ///
-  /// STILL A GUESS. Two people walking "together" do not walk on parallel
-  /// lines — they converge, diverge, and swap sides — and the spread of that is
-  /// exactly what this number is, so it cannot be derived from sensor specs. It
-  /// needs one recording of two phones walking a straight line side by side.
-  final double walkTogetherHeadingSigmaRad;
-
   // --- Frame drift ----------------------------------------------------------
 
   /// Random-walk intensity on the frame offset, radians per root second.
@@ -235,9 +206,6 @@ class FusionConfig {
     this.initialPositionSigmaM = 1000.0,
     this.initialFrameSigmaRad = math.pi,
     this.rendezvousSigmaM = 0.5,
-    this.walkTogetherSigmaM = 2.0,
-    this.walkTogetherMinDisplacementM = 5.0,
-    this.walkTogetherHeadingSigmaRad = 0.20,
     this.frameDriftRadPerRootSec = 0.01,
     this.uwbRangeSigmaM = 0.3,
     this.uwbAzimuthSigmaRad = 0.20,

@@ -112,23 +112,22 @@ void main() {
     expect(s.history.events.map((e) => e.label), isNot(contains('align')));
   });
 
-  test('a walk-together window is recorded as a span, not two marks', () {
+  /// The walk-together window was the only span this recorded, and it has been
+  /// removed. Kept as a test that the actions still *decode* — they survive so
+  /// logs made before the removal open — while producing nothing.
+  test('a walk-together action from an old log is decoded and ignored', () {
     final s = run(
       seconds: 40,
       each: (e, t) {
         if (t == 5 * kMicrosPerSecond) {
-          e.handle(
-              UserActionEvent(t, action: UserAction.walkTogetherStart));
+          e.handle(UserActionEvent(t, action: UserAction.walkTogetherStart));
         }
         if (t == 20 * kMicrosPerSecond) {
           e.handle(UserActionEvent(t, action: UserAction.walkTogetherEnd));
         }
       },
     );
-    final spans = s.history.events.where((e) => e.isSpan).toList();
-    expect(spans, isNotEmpty, reason: 'the useful question about a walk '
-        'together is how long it lasted');
-    expect(spans.first.endT! - spans.first.t, closeTo(15, 1));
+    expect(s.history.events.where((e) => e.isSpan), isEmpty);
   });
 
   test('clearing leaves it indistinguishable from a fresh one', () {

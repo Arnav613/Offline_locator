@@ -579,29 +579,6 @@ class _RadarScreenState extends State<RadarScreen>
       ));
     }
 
-    if (state != null && !state.walkingTogether && state.lastRendezvous != null) {
-      // A rendezvous fixes position but says nothing about which way either
-      // phone thinks north is. Walking a few steps side by side is the only
-      // correction available for that on a cross-platform pair.
-      final since = state.timeSinceRendezvous;
-      if (since != null && since < const Duration(seconds: 60)) {
-        banners.add(_Banner(
-          icon: Icons.directions_walk,
-          text: 'Walk a few steps together — that is what lines up which way '
-              'each phone thinks it is facing.',
-          colour: theme.colorScheme.secondary,
-          action: ('Walking now', () => _live.act(UserAction.walkTogetherStart)),
-        ));
-      }
-    } else if (state != null && state.walkingTogether) {
-      banners.add(_Banner(
-        icon: Icons.directions_walk,
-        text: 'Keep walking side by side…',
-        colour: theme.colorScheme.secondary,
-        action: ('Done', () => _live.act(UserAction.walkTogetherEnd)),
-      ));
-    }
-
     return banners.take(2).toList();
   }
 

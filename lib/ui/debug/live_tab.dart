@@ -703,7 +703,6 @@ class _RelativeCard extends StatelessWidget {
                   : '${state.timeSinceRendezvous!.inSeconds} s'
                       '  (${stats.rendezvousResets} total)'
             ),
-            ('walk-together fixes', '${stats.walkTogetherFixes}'),
             if (stats.peerDiscontinuities > 0)
               ('peer gaps', '${stats.peerDiscontinuities}'),
             if (state.relativeAltitudeM != null)
@@ -744,33 +743,8 @@ class _RelativeCard extends StatelessWidget {
                 child: const Text("We're together"),
               ),
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              // A rendezvous pins position and says nothing about north, which
-              // is why this exists as a second, separate button rather than
-              // being folded into the first.
-              child: OutlinedButton(
-                onPressed: linked
-                    ? () => session.act(state.walkingTogether
-                        ? UserAction.walkTogetherEnd
-                        : UserAction.walkTogetherStart)
-                    : null,
-                child: Text(state.walkingTogether
-                    ? 'Stop walking together'
-                    : 'Walk together'),
-              ),
-            ),
           ],
         ),
-        if (state.walkingTogether) ...[
-          const SizedBox(height: 8),
-          Text(
-            'Walk side by side for at least 5 m each, then stop. Shorter than '
-            'that and the angle between the two paths is mostly noise, and the '
-            'window is refused.',
-            style: theme.textTheme.bodySmall,
-          ),
-        ],
       ],
     );
   }

@@ -10,9 +10,6 @@ enum FusionUpdate {
   /// Manual or automatic "we're together".
   rendezvous,
 
-  /// A bracketed window of the pair walking side by side.
-  walkTogether,
-
   /// UWB time-of-flight distance.
   uwbRange,
 
@@ -98,7 +95,6 @@ class RelativeEkf {
   FusionUpdate? _lastUpdate;
 
   int _rendezvousCount = 0;
-  int _walkTogetherCount = 0;
   int _uwbUpdates = 0;
   int _bleUpdates = 0;
 
@@ -188,7 +184,6 @@ class RelativeEkf {
 
   FusionUpdate? get lastUpdate => _lastUpdate;
   int get rendezvousCount => _rendezvousCount;
-  int get walkTogetherCount => _walkTogetherCount;
   int get uwbUpdates => _uwbUpdates;
   int get bleUpdates => _bleUpdates;
 
@@ -211,7 +206,6 @@ class RelativeEkf {
     _anchored = false;
     _lastUpdate = null;
     _rendezvousCount = 0;
-    _walkTogetherCount = 0;
     _uwbUpdates = 0;
     _bleUpdates = 0;
   }
@@ -330,51 +324,6 @@ class RelativeEkf {
     _rendezvousCount++;
     _lastUpdate = FusionUpdate.rendezvous;
   }
-
-  /// A window of the pair walking side by side, which is the one everyday
-  /// measurement that observes the frame offset directly.
-  ///
-  /// [selfDelta] is our net displacement over the window in our frame;
-  /// [peerDelta] is the peer's over the same window in theirs. Walking together
-  /// means those are the same physical vector, so the angle between them is
-  /// theta, straightforwardly and without any UWB hardware.
-  ///
-  /// Returns false and changes nothing if either path was too short to have a
-  /// direction — see [FusionConfig.walkTogetherMinDisplacementM]. Refusing is
-  /// important: a pair who tapped the button and then stood still would
-  /// otherwise hand the filter the angle between two noise vectors, with the
-  /// tight sigma of a deliberate measurement attached to it.
-  bool updateWalkTogether(
-    Micros t, {
-    required Vec2 selfDelta,
-    required Vec2 peerDelta,
-    double? headingSigmaRad,
-    double? positionSigmaM,
-  }) {
-    final minD = config.walkTogetherMinDisplacementM;
-    if (selfDelta.norm < minD || peerDelta.norm < minD) return false;
-
-    // Position first, while the covariance still reflects the walk. Both phones
-    // are in the same place to within a stride or two.
-    _updatePosition(Vec2.zero, positionSigmaM ?? config.walkTogetherSigmaM);
-
-    // h(x) = angle of the peer's path once rotated into our frame; z = angle of
-    // ours. Expressed through [Vec2.bearing] rather than atan2 of the raw
-    // components so the clockwise-from-north convention is used consistently —
-    // and note the operands are the other way round from what the difference of
-    // two *maths* angles would be, because bearings increase clockwise while
-    // theta turns counter-clockwise.
-    final rotated = peerDelta.rotated(_theta);
-    final innovation = wrapPi(rotated.bearing - selfDelta.bearing);
-    final s = headingSigmaRad ?? config.walkTogetherHeadingSigmaRad;
-    _scalarUpdate(0, 0, 1, innovation, s * s);
-
-    _anchored = true;
-    _walkTogetherCount++;
-    _lastUpdate = FusionUpdate.walkTogether;
-    return true;
-  }
-
   /// UWB time-of-flight distance. Observes the length of the relative vector but
   /// nothing about its direction.
   ///

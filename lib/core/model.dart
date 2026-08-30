@@ -253,11 +253,18 @@ enum UserAction {
   /// "We're together" — the strongest correction available. Relative position
   /// is known to be exactly zero, which resets accumulated drift.
   ///
-  /// Note this resets position but *not* heading offset; that needs the two of
-  /// them to walk together briefly, which the UI prompts for afterwards.
+  /// Note this resets position but *not* heading offset, which only
+  /// [UserAction.align] establishes.
   rendezvous,
 
-  /// Both confirmed walking side by side, which does observe the heading offset.
+  /// A bracketed window of the pair walking side by side, which used to observe
+  /// the heading offset.
+  ///
+  /// **Nothing fires these any more and nothing acts on them.** The correction
+  /// was removed; shared north now comes only from [UserAction.align]. They are
+  /// kept for the same reason [calibrationComplete] is — [UserActionEvent]
+  /// decodes an action by name, so deleting the names would make every log
+  /// recorded before the removal unopenable rather than merely out of date.
   walkTogetherStart,
   walkTogetherEnd,
 

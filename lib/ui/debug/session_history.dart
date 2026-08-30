@@ -87,8 +87,6 @@ class SessionHistory {
   Micros? _lastRendezvous;
   Micros? _lastAutoTogether;
   bool _wasAligned = false;
-  bool _wasWalkingTogether = false;
-  double? _walkTogetherStart;
   int _prevOutOfOrder = 0;
   FusionUpdate? _lastFusion;
 
@@ -204,21 +202,6 @@ class SessionHistory {
     if (s.aligned && !_wasAligned) mark('align');
     _wasAligned = s.aligned;
 
-    // A span rather than two marks: the useful question about a walk-together
-    // is how long it lasted, and two independent markers make that a subtraction
-    // the reader has to do.
-    if (s.walkingTogether && !_wasWalkingTogether) {
-      _walkTogetherStart = t;
-    } else if (!s.walkingTogether && _wasWalkingTogether) {
-      final start = _walkTogetherStart;
-      if (start != null) {
-        if (events.length >= _maxEvents) events.removeAt(0);
-        events.add(SeriesEvent(start, 'walk together', endT: t));
-      }
-      _walkTogetherStart = null;
-    }
-    _wasWalkingTogether = s.walkingTogether;
-
     if (s.lastFusionUpdate != null && s.lastFusionUpdate != _lastFusion) {
       _lastFusion = s.lastFusionUpdate;
       // The radio-range and touch updates fire often enough to bury everything
@@ -259,8 +242,6 @@ class SessionHistory {
     _lastRendezvous = null;
     _lastAutoTogether = null;
     _wasAligned = false;
-    _wasWalkingTogether = false;
-    _walkTogetherStart = null;
     _prevOutOfOrder = 0;
     _lastFusion = null;
   }

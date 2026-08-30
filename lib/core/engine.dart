@@ -487,10 +487,11 @@ class Engine implements SelfView {
         _calibrated = true;
       case UserAction.rendezvous:
         _track(e.peerId).applyRendezvous(e.t);
+      // Both no-ops: the correction they drove is gone, and they survive only
+      // so a log recorded before the removal still decodes. See [UserAction].
       case UserAction.walkTogetherStart:
-        _track(e.peerId).beginWalkTogether();
       case UserAction.walkTogetherEnd:
-        _track(e.peerId).endWalkTogether(e.t);
+        break;
       case UserAction.align:
         _applyAlignment(e);
       case UserAction.sessionEnd:
@@ -630,7 +631,6 @@ class Engine implements SelfView {
         bleRssiSmoothed: bleRange.smoothedRssiDbm,
         bleRssiSpreadDb: bleRange.spreadDb,
         rendezvousHeldFor: rendezvous.heldFor(_now),
-        walkingTogether: focused.walkTogetherOpen,
         aligned: isAligned,
         lastFusionUpdate: fusion.lastUpdate,
         // Read off the *selected* distance, not the filter's own. The nudge asks
@@ -666,7 +666,6 @@ class Engine implements SelfView {
           outOfOrderEvents: _outOfOrder,
           largestImuGap: _largestImuGap,
           rendezvousResets: fusion.rendezvousCount,
-          walkTogetherFixes: fusion.walkTogetherCount,
           bleRangeUpdates: focused.bleRangeUpdates,
           satelliteVetoes: focused.satelliteVetoes,
           autoTogetherResets: focused.autoTogetherResets,
