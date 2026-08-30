@@ -134,6 +134,9 @@ class Engine implements SelfView {
   double? get calibrationObservationDbm => focused.calibrationObservationDbm;
   Micros? get calibrationObservationTime => focused.calibrationObservationTime;
 
+  /// The sequence number on the last packet from [id], for the relay.
+  int? sequenceFor(PeerId id) => _tracks[id]?.lastSequence;
+
   /// Points the flat fields of [EngineState] at [id].
   ///
   /// A pure change of viewpoint — no filter is touched, nothing is recomputed,

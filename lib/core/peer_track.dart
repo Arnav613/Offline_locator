@@ -1043,4 +1043,11 @@ class PeerTrack {
     // exists to exclude.
     return true;
   }
+
+  /// The sequence number on the last packet we had from this friend.
+  ///
+  /// Read by the relay so a position we forward is keyed by the number its
+  /// *origin* authored. See [RelayRouter] for why a key minted by the relay
+  /// would make one observation look like several.
+  int? get lastSequence => _peer?.sequence ?? _lastRelaySequence;
 }

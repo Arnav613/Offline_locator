@@ -8,6 +8,7 @@ import '../ble/control_frame.dart';
 import '../ble/ephemeral_id.dart';
 import '../ble/gnss_frame.dart';
 import '../ble/peer_name_frame.dart';
+import '../ble/group_link.dart';
 import '../ble/link_manager.dart';
 import '../ble/packet_codec.dart';
 import '../core/engine.dart';
@@ -27,6 +28,7 @@ import '../platform/sensor_reorder.dart';
 import '../platform/sensor_stream.dart';
 import '../uwb/uwb_coordinator.dart';
 import '../uwb/uwb_transport.dart';
+import 'group.dart';
 import 'track.dart';
 
 enum LiveStatus { idle, starting, running, stopping, failed }
@@ -82,6 +84,12 @@ class LiveSession extends ChangeNotifier {
   /// recognise, so the link stays down even if a transport was supplied.
   final SessionKey? sessionKey;
 
+  /// The group to run, or null for an ordinary pairwise session.
+  ///
+  /// Takes precedence over [sessionKey] when both are given, because the radio
+  /// can only be in one of the two and a group is the more specific request.
+  final Group? group;
+
   final LinkConfig linkConfig;
 
   /// The UWB transport, or null to run without ranging.
@@ -104,6 +112,7 @@ class LiveSession extends ChangeNotifier {
     EngineConfig? config,
     this.transport,
     this.sessionKey,
+    this.group,
     this.uwbTransport,
     this.linkConfig = const LinkConfig(),
     this.uwbConfig = const UwbConfig(),
@@ -151,6 +160,14 @@ class LiveSession extends ChangeNotifier {
   Micros? _firstEventTime;
 
   LinkManager? _link;
+
+  /// The group's links, when this session is running as a group.
+  ///
+  /// Exclusive with [_link] and not layered on top of it: a phone has one radio,
+  /// and a pairwise manager and a group's slots would both be scanning,
+  /// advertising and dialling the same friends over each other.
+  GroupLink? _groupLink;
+
   StreamSubscription<BleTransportEvent>? _linkSubscription;
   BleAvailability? _bleAvailability;
 
@@ -201,6 +218,14 @@ class LiveSession extends ChangeNotifier {
 
   LinkManager? get link => _link;
 
+  /// The group's links, when there is a group. Null in a pairwise session.
+  GroupLink? get groupLink => _groupLink;
+
+  /// The group this session is running, live: the roster gossips, so what comes
+  /// back here changes as members are heard from.
+  Group? get liveGroup => _group;
+  Group? _group;
+
   UwbCoordinator? get uwb => _uwb;
 
   /// Why ranging is not running, when it is not. Almost always
@@ -215,6 +240,9 @@ class LiveSession extends ChangeNotifier {
   /// before the manager exists (or when it failed to start at all).
   BleAvailability? get bleAvailability =>
       _link?.lastAvailability ?? _bleAvailability;
+
+  /// Whether this session is running a group rather than a single pairing.
+  bool get isGroupSession => _groupLink != null;
 
   bool get isRunning => _status == LiveStatus.running;
 
@@ -633,14 +661,16 @@ class LiveSession extends ChangeNotifier {
     // an adapter timestamping wrongly — and blunt it for the real bug it exists
     // to catch.
     final link = _link;
+    final groupLink = _groupLink;
     final uwb = _uwb;
     // Ranging fixes are stamped on the same sensor clock and merged the same
     // way, for the same reason: appending them would trip the out-of-order
     // counter that exists to catch a mis-stamping adapter.
-    final events = link == null && uwb == null
+    final events = link == null && groupLink == null && uwb == null
         ? ordered
         : (<Event>[
             if (link != null) ...link.drainEvents(),
+            if (groupLink != null) ...groupLink.drainEvents(),
             if (uwb != null) ...uwb.drainEvents(),
             ...ordered,
           ]..sort((a, b) => a.t.compareTo(b.t)));
@@ -652,6 +682,9 @@ class LiveSession extends ChangeNotifier {
     // The link's heartbeat: sends, RSSI sampling and reconnection all happen
     // here, off the sensor clock. Nothing downstream of the engine owns a timer.
     if (link != null) unawaited(link.tick(engine.now));
+    // The group's heartbeat: every slot's sends and reconnects, plus the
+    // forwarding, on the same clock and for the same reason.
+    if (groupLink != null) unawaited(groupLink.tick(engine.now));
 
     // Our half of the global solution, on the same clock and for the same
     // reason. Rate-limited inside, and a no-op whenever GNSS is off or the link
@@ -730,8 +763,16 @@ class LiveSession extends ChangeNotifier {
   /// start because Bluetooth is off would lose the night's data over a setting.
   Future<void> _startLink(Micros now) async {
     final transport = this.transport;
+    if (transport == null) return;
+
+    final group = this.group;
+    if (group != null) {
+      await _startGroupLink(transport, group, now);
+      return;
+    }
+
     final key = sessionKey;
-    if (transport == null || key == null || _link != null) return;
+    if (key == null || _link != null) return;
 
     try {
       final manager = LinkManager(
@@ -763,6 +804,76 @@ class LiveSession extends ChangeNotifier {
         reason: BleUnavailableReason.unsupported,
       );
     }
+  }
+
+  /// Brings the group's links up.
+  ///
+  /// No UWB coordinator alongside, and that is a real limitation rather than an
+  /// oversight: `UwbCoordinator` negotiates a session between exactly two
+  /// phones, and which of a group's several links it would belong to is a
+  /// question nobody has answered. A group runs on dead reckoning, radio range
+  /// and satellites, which is what every mixed-platform pair already runs on.
+  Future<void> _startGroupLink(
+    BleTransport transport,
+    Group group,
+    Micros now,
+  ) async {
+    if (_groupLink != null) return;
+    _group = group;
+
+    try {
+      final link = GroupLink(
+        transport: transport,
+        // Read live rather than captured: the roster gossips, and a link that
+        // held the group it started with would never learn about a member who
+        // joined after it came up.
+        group: () => _group ?? group,
+        selfState: _selfState,
+        estimateOf: _relayEstimate,
+        config: linkConfig,
+      );
+      _groupLink = link;
+
+      // No subscription here, unlike the pairwise path: [GroupLink] listens to
+      // the transport itself, because it has to fan each event out to the slot
+      // it belongs to before any manager sees it.
+      _bleAvailability = await link.start(now);
+    } catch (e) {
+      _bleAvailability = const BleAvailability(
+        ready: false,
+        reason: BleUnavailableReason.unsupported,
+      );
+    }
+  }
+
+  /// What we currently believe about one member, for [GroupLink] to forward.
+  ///
+  /// Null for anybody the filter cannot place, which is the right thing to
+  /// forward nothing about: relaying a position we do not have would be
+  /// inventing one. Read off the engine's own snapshot rather than kept
+  /// alongside it, so what we tell other people is exactly what our screen says.
+  RelayEstimate? _relayEstimate(MemberId member) {
+    final engine = _engine;
+    if (engine == null) return null;
+
+    final solution = engine.snapshot().peers[PeerId(member.value)];
+    final position = solution?.position;
+    final sigma = solution?.sigmaM;
+    if (solution == null || position == null || sigma == null) return null;
+
+    final seen = solution.lastSeen;
+    return (
+      position: position,
+      sigmaM: sigma,
+      // The origin's own sequence is the de-duplication key — see
+      // [RelayRouter]. Taken from their packet rather than minted here, so two
+      // relays forwarding the same observation are recognisably doing that.
+      sequence: engine.sequenceFor(PeerId(member.value)) ?? 0,
+      hops: solution.hops,
+      age: seen == null
+          ? Duration.zero
+          : Duration(microseconds: engine.now - seen),
+    );
   }
 
   /// Brings ranging up alongside the link.
@@ -866,6 +977,15 @@ class LiveSession extends ChangeNotifier {
       }
     }
     _link = null;
+
+    final groupLink = _groupLink;
+    if (groupLink != null) {
+      await groupLink.stop(_engine?.now ?? 0);
+      for (final event in groupLink.drainEvents()) {
+        _dispatch(event);
+      }
+    }
+    _groupLink = null;
 
     // After the link, because tearing the session down produces ranging events
     // of its own, and before the recorder closes so they still land in the log.
