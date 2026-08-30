@@ -30,7 +30,12 @@ class GroupScreen extends StatelessWidget {
   /// link — see `GroupInviteFrame`.
   final List<PairedSession> peers;
 
-  final void Function(String name)? onCreate;
+  /// Makes a group and invites the friends chosen in the same breath.
+  ///
+  /// A group of one has nothing to find, so the two are one action rather than
+  /// two: [peerIds] is never empty, and the create flow will not complete
+  /// without it.
+  final void Function(String name, List<String> peerIds)? onCreate;
 
   /// Sends an invitation to a paired friend, over the link this phone already
   /// has with them.
@@ -114,12 +119,12 @@ class GroupScreen extends StatelessWidget {
   }
 
   Future<void> _create(BuildContext context) async {
-    final name = await showDialog<String>(
+    final result = await showDialog<_NewGroup>(
       context: context,
-      builder: (_) => const _NameDialog(),
+      builder: (_) => _NewGroupDialog(peers: peers),
     );
-    if (name == null || name.trim().isEmpty) return;
-    onCreate?.call(name.trim());
+    if (result == null) return;
+    onCreate?.call(result.name, result.peerIds);
   }
 }
 
@@ -222,10 +227,25 @@ class _GroupCard extends StatelessWidget {
           if (onStart != null) ...[
             const SizedBox(height: Spacing.md),
             FilledButton.icon(
-              onPressed: () => onStart!(group),
+              // Off until somebody else is actually in the roster. A delivered
+              // invitation is not a member: whether they tapped accept happened
+              // on their phone, and starting a hunt for nobody would draw an
+              // empty radar and read as the estimator failing.
+              onPressed: others.isEmpty ? null : () => onStart!(group),
               icon: const Icon(Icons.my_location),
               label: const Text('Find everyone'),
             ),
+            if (others.isEmpty) ...[
+              const SizedBox(height: Spacing.xs),
+              Text(
+                pending.isEmpty
+                    ? 'Invite somebody first — there is nobody to find yet.'
+                    : 'Waiting for somebody to accept. There is nobody to '
+                        'find until one of them does.',
+                style: theme.textTheme.bodySmall
+                    ?.copyWith(color: context.mutedColor),
+              ),
+            ],
           ],
           if (_invitable.isNotEmpty && onInvite != null) ...[
             const SizedBox(height: Spacing.sm),
@@ -343,15 +363,38 @@ class _InviteSheet extends StatelessWidget {
   }
 }
 
-class _NameDialog extends StatefulWidget {
-  const _NameDialog();
+/// What the create flow returns: a name, and the friends to invite into it.
+class _NewGroup {
+  final String name;
+  final List<String> peerIds;
 
-  @override
-  State<_NameDialog> createState() => _NameDialogState();
+  const _NewGroup(this.name, this.peerIds);
 }
 
-class _NameDialogState extends State<_NameDialog> {
+/// Names a group and picks who is in it, in one step.
+///
+/// The two are not separable. A group with only you in it is a key with nothing
+/// to say, and every question this app answers is about somebody else — so
+/// Create stays off until at least one friend is ticked.
+class _NewGroupDialog extends StatefulWidget {
+  final List<PairedSession> peers;
+
+  const _NewGroupDialog({required this.peers});
+
+  @override
+  State<_NewGroupDialog> createState() => _NewGroupDialogState();
+}
+
+class _NewGroupDialogState extends State<_NewGroupDialog> {
   final _controller = TextEditingController();
+  final _chosen = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    // So Create wakes up the moment there is a name, not on the next rebuild.
+    _controller.addListener(() => setState(() {}));
+  }
 
   @override
   void dispose() {
@@ -359,16 +402,68 @@ class _NameDialogState extends State<_NameDialog> {
     super.dispose();
   }
 
+  bool get _ready => _controller.text.trim().isNotEmpty && _chosen.isNotEmpty;
+
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
     return AlertDialog(
-      title: const Text('Name this group'),
-      content: TextField(
-        controller: _controller,
-        autofocus: true,
-        textCapitalization: TextCapitalization.sentences,
-        decoration: const InputDecoration(hintText: 'The pub'),
-        onSubmitted: (v) => Navigator.of(context).pop(v),
+      title: const Text('New group'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              textCapitalization: TextCapitalization.sentences,
+              decoration: const InputDecoration(hintText: 'The pub'),
+            ),
+            const SizedBox(height: Spacing.md),
+            if (widget.peers.isEmpty)
+              // Not an error state — it is the one prerequisite, said plainly.
+              // An invitation travels over an already-authenticated pairwise
+              // link, so there is nothing to send one down yet.
+              Text(
+                'Pair with a friend first. A group is made of people you have '
+                'already paired with — that link is what carries the '
+                'invitation safely.',
+                style: theme.textTheme.bodySmall
+                    ?.copyWith(color: context.mutedColor),
+              )
+            else ...[
+              Text(
+                'Who is in it?',
+                style: theme.textTheme.labelMedium
+                    ?.copyWith(color: context.mutedColor),
+              ),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final peer in widget.peers)
+                      CheckboxListTile(
+                        value: _chosen.contains(peer.id),
+                        onChanged: (on) => setState(() {
+                          if (on ?? false) {
+                            _chosen.add(peer.id);
+                          } else {
+                            _chosen.remove(peer.id);
+                          }
+                        }),
+                        secondary: Avatar(name: peer.peerName, size: 32),
+                        title: Text(peer.peerName),
+                        contentPadding: EdgeInsets.zero,
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
       actions: [
         TextButton(
@@ -376,7 +471,10 @@ class _NameDialogState extends State<_NameDialog> {
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: () => Navigator.of(context).pop(_controller.text),
+          onPressed: _ready
+              ? () => Navigator.of(context)
+                  .pop(_NewGroup(_controller.text.trim(), _chosen.toList()))
+              : null,
           child: const Text('Create'),
         ),
       ],

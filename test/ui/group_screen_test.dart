@@ -42,7 +42,7 @@ Future<void> _pump(
   List<Group> groups = const [],
   bool loaded = true,
   List<PairedSession> peers = const [],
-  void Function(String)? onCreate,
+  void Function(String, List<String>)? onCreate,
   void Function(String, String)? onInvite,
   void Function(String)? onLeave,
   void Function(Group)? onStart,
@@ -73,7 +73,7 @@ void main() {
   });
 
   testWidgets('an install with no groups is offered one', (tester) async {
-    await _pump(tester, onCreate: (_) {});
+    await _pump(tester, onCreate: (_, _) {});
     expect(find.text('No groups yet'), findsOneWidget);
     expect(find.text('Make a group'), findsOneWidget);
   });
@@ -98,29 +98,88 @@ void main() {
     expect(find.text('Untitled group'), findsOneWidget);
   });
 
-  testWidgets('creating a group asks for a name and reports it', (tester) async {
+  testWidgets('creating a group asks for a name and for who is in it',
+      (tester) async {
     String? created;
-    await _pump(tester, groups: [_group()], onCreate: (n) => created = n);
+    List<String>? invited;
+    final bob = _peer('Bob');
+    await _pump(
+      tester,
+      groups: [_group()],
+      peers: [bob],
+      onCreate: (n, ids) {
+        created = n;
+        invited = ids;
+      },
+    );
 
     await tester.tap(find.text('New group'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), '  festival  ');
+    await tester.tap(find.text('Bob'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Create'));
     await tester.pumpAndSettle();
 
     expect(created, 'festival');
+    expect(invited, [bob.id]);
+  });
+
+  /// A group of one is a key with nothing to say. The name alone is not enough.
+  testWidgets('a group cannot be created with nobody in it', (tester) async {
+    var called = false;
+    await _pump(
+      tester,
+      groups: [_group()],
+      peers: [_peer('Bob')],
+      onCreate: (_, _) => called = true,
+    );
+
+    await tester.tap(find.text('New group'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'festival');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Create'));
+    await tester.pumpAndSettle();
+
+    expect(called, isFalse);
   });
 
   testWidgets('a group named only in whitespace is not created', (tester) async {
     var called = false;
-    await _pump(tester, groups: [_group()], onCreate: (_) => called = true);
+    await _pump(
+      tester,
+      groups: [_group()],
+      peers: [_peer('Bob')],
+      onCreate: (_, _) => called = true,
+    );
 
     await tester.tap(find.text('New group'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), '   ');
+    await tester.tap(find.text('Bob'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Create'));
     await tester.pumpAndSettle();
 
+    expect(called, isFalse);
+  });
+
+  /// With nobody paired there is nothing an invitation can travel down, so the
+  /// flow says the prerequisite rather than letting a dead group be made.
+  testWidgets('with nobody paired, the create flow says why it cannot finish',
+      (tester) async {
+    var called = false;
+    await _pump(tester, groups: [_group()], onCreate: (_, _) => called = true);
+
+    await tester.tap(find.text('New group'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'festival');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Pair with a friend first'), findsOneWidget);
+
+    await tester.tap(find.text('Create'));
+    await tester.pumpAndSettle();
     expect(called, isFalse);
   });
 
@@ -220,6 +279,40 @@ void main() {
         (tester) async {
       await _pump(tester, groups: [_group()]);
       expect(find.text('Find everyone'), findsNothing);
+    });
+
+    /// There is nobody to find, so the radar would draw an empty sweep and read
+    /// as the estimator failing rather than as an empty group.
+    testWidgets('a group of just you cannot be started', (tester) async {
+      var started = false;
+      await _pump(tester, groups: [_group()], onStart: (_) => started = true);
+
+      await tester.tap(find.text('Find everyone'), warnIfMissed: false);
+      await tester.pumpAndSettle();
+
+      expect(started, isFalse);
+      expect(find.textContaining('Invite somebody first'), findsOneWidget);
+    });
+
+    /// A delivered invitation is not a member: whether they tapped accept
+    /// happened on their phone, out of earshot.
+    testWidgets('a delivered invitation is not enough to start', (tester) async {
+      var started = false;
+      await _pump(
+        tester,
+        groups: [
+          _group(invitations: {'peer-1': DateTime.utc(2026, 8, 30)}),
+        ],
+        peers: [_peer('Bob')],
+        onStart: (_) => started = true,
+      );
+
+      await tester.tap(find.text('Find everyone'), warnIfMissed: false);
+      await tester.pumpAndSettle();
+
+      expect(started, isFalse);
+      expect(find.textContaining('Waiting for somebody to accept'),
+          findsOneWidget);
     });
 
     testWidgets('back is offered explicitly, since a stage is not a route',

@@ -287,6 +287,22 @@ class _FlowState extends State<_Flow> {
   /// identity for somebody else, so the friend becomes a member the first time
   /// a session actually sees them, and until then what is recorded is that the
   /// invitation was delivered.
+  /// Makes the group, then sends every invitation it was created with.
+  ///
+  /// One after another rather than at once: each invitation is a GATT
+  /// connection to a different phone, and the radio can only hold one
+  /// handshake at a time.
+  Future<void> _onCreateGroup(String name, List<String> peerIds) async {
+    final group = await _groups.create(
+      name: name,
+      creatorName: widget.settings.userName,
+    );
+    for (final peerId in peerIds) {
+      if (!mounted) return;
+      await _onInvite(group.id, peerId);
+    }
+  }
+
   Future<void> _onInvite(String groupId, String peerId) async {
     final group = _groups.byId(groupId);
     PairedSession? peer;
@@ -466,10 +482,7 @@ class _FlowState extends State<_Flow> {
             groups: _groups.groups,
             loaded: _groups.loaded,
             peers: _peers,
-            onCreate: (name) => _groups.create(
-              name: name,
-              creatorName: widget.settings.userName,
-            ),
+            onCreate: _onCreateGroup,
             onInvite: _onInvite,
             onLeave: _onLeaveGroup,
             onStart: (group) => setState(() {
