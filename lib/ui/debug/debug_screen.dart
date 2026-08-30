@@ -15,7 +15,6 @@ import 'charts_tab.dart';
 import 'live_tab.dart';
 import 'sensors_tab.dart';
 import 'session_history.dart';
-import 'synthetic_tab.dart';
 import 'timeline_tab.dart';
 import 'track_tab.dart';
 
@@ -47,11 +46,11 @@ final SessionKey _debugSessionKey = SessionKey(
 /// question about an estimator needs. **Track** is it in space. **Sensors** is
 /// whether the hardware underneath any of it is behaving.
 ///
-/// **Synthetic** runs the same engine against a generated walk with a known
-/// answer, and the split from Live is the point: anything that behaves
-/// differently between them is a fault in the native layer rather than in the
-/// estimator, which is otherwise a genuinely hard thing to tell apart on a
-/// dancefloor at 2am.
+/// There used to be a **Synthetic** tab, running the same engine against a
+/// generated walk with a known answer. The generator it drove
+/// (`core/replay/synthetic.dart`) is still there and is exercised by a dozen
+/// test files, which is where a known-answer run belongs: it is a thing to
+/// assert on in CI, not a thing to watch on a phone.
 ///
 /// ## Why the session lives here
 ///
@@ -125,7 +124,7 @@ class _DebugScreenState extends State<DebugScreen> {
   @override
   Widget build(BuildContext context) {
     return DefaultTabController(
-      length: 6,
+      length: 5,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Diagnostics'),
@@ -140,7 +139,6 @@ class _DebugScreenState extends State<DebugScreen> {
                   icon: Icon(Icons.view_timeline, size: 18)),
               Tab(text: 'Track', icon: Icon(Icons.route, size: 18)),
               Tab(text: 'Sensors', icon: Icon(Icons.memory, size: 18)),
-              Tab(text: 'Synthetic', icon: Icon(Icons.science, size: 18)),
             ],
           ),
         ),
@@ -151,7 +149,6 @@ class _DebugScreenState extends State<DebugScreen> {
             TimelineTab(session: _session, history: _history),
             TrackTab(session: _session),
             SensorsTab(session: _session, history: _history),
-            const SyntheticTab(),
           ],
         ),
       ),

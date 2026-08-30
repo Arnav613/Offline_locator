@@ -145,7 +145,6 @@ class LiveSession extends ChangeNotifier {
   String? _logPath;
   int _eventsRecorded = 0;
   int _droppedSamples = 0;
-  int _batches = 0;
 
   StreamSubscription<SensorBatch>? _subscription;
   bool _sessionStartInjected = false;
@@ -194,7 +193,6 @@ class LiveSession extends ChangeNotifier {
   String? get logPath => _logPath;
   int get eventsRecorded => _eventsRecorded;
   int get droppedSamples => _droppedSamples;
-  int get batchesReceived => _batches;
   List<GroundTruthMark> get marks => List.unmodifiable(_marks);
 
   /// The estimated trajectory so far, for drawing. Decimated by distance, so it
@@ -310,7 +308,6 @@ class LiveSession extends ChangeNotifier {
 
       _eventsRecorded = 0;
       _droppedSamples = 0;
-      _batches = 0;
       _marks.clear();
       _track.clear();
       _sessionStartInjected = false;
@@ -475,18 +472,12 @@ class LiveSession extends ChangeNotifier {
     try {
       _dispatch(GnssFrame.decode(payload, t: engine.now));
     } on PacketFormatException {
-      _peerGnssFramesRejected++;
       return;
     }
     _state = engine.snapshot();
     notifyListeners();
   }
 
-  /// Frames from the peer that could not be decoded. Non-zero with a healthy
-  /// link means a build mismatch — invisible otherwise, because the only symptom
-  /// is a global tier that never engages.
-  int get peerGnssFramesRejected => _peerGnssFramesRejected;
-  int _peerGnssFramesRejected = 0;
 
   /// The name most recently *sent*, or null when the peer has not been told
   /// what this phone's owner is called since the link last came up.
@@ -555,8 +546,6 @@ class LiveSession extends ChangeNotifier {
     onPeerName?.call(name);
   }
 
-  int get gnssFramesSent => _gnssFramesSent;
-  int _gnssFramesSent = 0;
 
   Micros? _lastGnssBroadcast;
   Micros? _lastGnssBroadcastFixTime;
@@ -585,7 +574,6 @@ class LiveSession extends ChangeNotifier {
 
     _lastGnssBroadcast = now;
     _lastGnssBroadcastFixTime = fix.t;
-    _gnssFramesSent++;
 
     unawaited(() async {
       try {
@@ -611,7 +599,6 @@ class LiveSession extends ChangeNotifier {
     final engine = _engine;
     if (engine == null || batch.isEmpty) return;
 
-    _batches++;
     _droppedSamples += batch.droppedSamples;
 
     // Order is guaranteed within a batch but not across them once the sensor

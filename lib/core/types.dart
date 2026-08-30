@@ -21,7 +21,6 @@ class Vec3 {
   static const Vec3 zero = Vec3(0, 0, 0);
 
   double get norm => math.sqrt(x * x + y * y + z * z);
-  double get normSquared => x * x + y * y + z * z;
 
   Vec3 operator +(Vec3 o) => Vec3(x + o.x, y + o.y, z + o.z);
   Vec3 operator -(Vec3 o) => Vec3(x - o.x, y - o.y, z - o.z);
@@ -109,8 +108,6 @@ class Quat {
     final s = 2 * (w * y - z * x);
     return math.asin(s.clamp(-1.0, 1.0));
   }
-
-  double get roll => math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y));
 
   List<double> toList() => [w, x, y, z];
 
@@ -252,15 +249,6 @@ class CircularAccumulator {
     if (_sumWeight <= 0) return null;
     if (_sumSin == 0 && _sumCos == 0) return null;
     return wrapPi(math.atan2(_sumSin, _sumCos)) / harmonic;
-  }
-
-  /// Circular standard deviation in radians, from the resultant length. Infinite
-  /// when the samples cancelled entirely.
-  double get circularSigma {
-    final r = concentration;
-    if (r <= 1e-9) return double.infinity;
-    if (r >= 1.0) return 0;
-    return math.sqrt(-2 * math.log(r)) / harmonic;
   }
 
   /// Adds one angle. [weight] lets a more trustworthy sample count for more —

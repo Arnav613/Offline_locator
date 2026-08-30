@@ -209,7 +209,6 @@ class Engine {
   bool _walkTogetherOpen = false;
   Vec2? _walkTogetherSelfStart;
   Vec2? _walkTogetherPeerStart;
-  bool _walkTogetherApplied = false;
 
   // --- Diagnostics ----------------------------------------------------------
 
@@ -762,7 +761,6 @@ class Engine {
     _walkTogetherOpen = true;
     _walkTogetherSelfStart = null;
     _walkTogetherPeerStart = null;
-    _walkTogetherApplied = false;
     _latchWalkTogetherStart();
   }
 
@@ -790,13 +788,12 @@ class Engine {
     _walkTogetherOpen = false;
     _walkTogetherSelfStart = null;
     _walkTogetherPeerStart = null;
-    _walkTogetherApplied = false;
 
     if (selfStart == null || peerStart == null || peerNow == null) return;
 
     final selfDelta = _selfPosition - selfStart;
     final peerDelta = peerNow - peerStart;
-    _walkTogetherApplied = fusion.updateWalkTogether(
+    fusion.updateWalkTogether(
       t,
       selfDelta: selfDelta,
       peerDelta: peerDelta,
@@ -1263,16 +1260,10 @@ class Engine {
         ),
       );
 
-  /// Whether the last closed walk-together window actually produced a heading
-  /// fix, as opposed to being refused for covering too little ground. Exposed
-  /// so the UI can say "walk a bit further" instead of silently doing nothing.
-  bool get lastWalkTogetherAccepted => _walkTogetherApplied;
-
   /// Most recent raw samples, for the debug screen.
   ImuEvent? get lastImu => _lastImu;
   MagEvent? get lastMag => _lastMag;
   BaroEvent? get lastBaro => _lastBaro;
   AttitudeEvent? get lastAttitude => _lastAttitude;
   GpsEvent? get lastGps => _lastGps;
-  PeerGpsEvent? get lastPeerGps => _lastPeerGps;
 }

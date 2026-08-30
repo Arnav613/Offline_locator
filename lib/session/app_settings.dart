@@ -46,32 +46,22 @@ class AppSettings {
   /// failure is a diagnostic that does not exist.
   final bool showDiagnostics;
 
-  /// Whether the session runs GNSS alongside the sensors.
+  /// Whether onboarding has already been shown once on this install.
   ///
-  /// This is the switch that decides whether the satellite fallback exists at
-  /// all. With it off the sensor stream is built with `gpsInterval: zero`, so no
-  /// fix is ever taken, none is broadcast to the peer, and `GlobalLocator`
-  /// returns null forever — which means no satellite distance, no `global`
-  /// tier, and an arrow that can only ever come from footsteps or UWB.
-  ///
-  /// On by default, because the fallback is the only part of this app whose
-  /// error does not grow with the length of the night, and a feature nobody
-  /// finds the setting for is a feature that does not exist. Worth turning off
-  /// for a long night entirely indoors, where it costs battery for fixes that
-  /// are wall reflections — which is exactly what the radar screen used to do
-  /// unconditionally, back when GNSS was only there to measure the stride.
-  ///
-  /// Needs to be on at **both** ends to do anything. The vector is the
-  /// difference between two fixes, so a phone whose peer is not broadcasting
-  /// has nothing to subtract.
-  final bool useSatellites;
+  /// Not a preference — a fact about the install, kept here because this file
+  /// is the only thing that outlives every pairing. It used to be inferred:
+  /// "no friends paired" stood in for "never been here", which is wrong for
+  /// anyone who removes their last friend and is then made to sit through the
+  /// introduction again. Onboarding is shown when this is false, and never
+  /// after.
+  final bool onboarded;
 
   const AppSettings({
     this.userName = '',
     this.useImperial = false,
     this.haptics = true,
     this.showDiagnostics = true,
-    this.useSatellites = true,
+    this.onboarded = false,
   });
 
   AppSettings copyWith({
@@ -79,26 +69,28 @@ class AppSettings {
     bool? useImperial,
     bool? haptics,
     bool? showDiagnostics,
-    bool? useSatellites,
+    bool? onboarded,
   }) =>
       AppSettings(
         userName: userName ?? this.userName,
         useImperial: useImperial ?? this.useImperial,
         haptics: haptics ?? this.haptics,
         showDiagnostics: showDiagnostics ?? this.showDiagnostics,
-        useSatellites: useSatellites ?? this.useSatellites,
+        onboarded: onboarded ?? this.onboarded,
       );
 
   Map<String, dynamic> toJson() => {
         // v3 dropped `themeMode`. A v2 file still carries one; it is simply not
         // read back, which is the whole migration — the app has one theme now,
         // so there is no preference left to honour or to reset.
-        'v': 3,
+        //
+        // v4 dropped `useSatellites` the same way, and added `onboarded`.
+        'v': 4,
         'userName': userName,
         'useImperial': useImperial,
         'haptics': haptics,
         'showDiagnostics': showDiagnostics,
-        'useSatellites': useSatellites,
+        'onboarded': onboarded,
       };
 
   /// Every field falls back to its default rather than throwing.
@@ -115,7 +107,11 @@ class AppSettings {
       useImperial: j['useImperial'] as bool? ?? false,
       haptics: j['haptics'] as bool? ?? true,
       showDiagnostics: j['showDiagnostics'] as bool? ?? true,
-      useSatellites: j['useSatellites'] as bool? ?? true,
+      // A file written before v4 has no flag, and its owner has certainly been
+      // through onboarding — they have a settings file. Defaulting an existing
+      // install to `true` is what stops the upgrade replaying the intro; a
+      // fresh install has no file at all and gets `false` from the constructor.
+      onboarded: j['onboarded'] as bool? ?? j.isNotEmpty,
     );
   }
 }

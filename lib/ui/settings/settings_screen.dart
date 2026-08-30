@@ -209,32 +209,6 @@ class SettingsScreen extends StatelessWidget {
             ),
           ),
           const SectionGap(),
-          const SectionHeader(
-            title: 'Tracking',
-            subtitle: 'How the two phones work out where each other are.',
-          ),
-          AppCard(
-            padding: const EdgeInsets.symmetric(vertical: Spacing.xxs),
-            child: SwitchListTile(
-              value: settings.useSatellites,
-              onChanged: (v) => onChanged(settings.copyWith(useSatellites: v)),
-              title: const Text('Use satellites outdoors'),
-              subtitle: Text(
-                settings.useSatellites
-                    // The property worth naming, because it is the one thing no
-                    // other source in the app has: it does not get worse.
-                    ? 'When you can both see the sky, the distance between you '
-                        'is measured rather than counted from your steps — so '
-                        'it does not drift the longer the night goes on. Turn '
-                        'off to save battery on a night entirely indoors. Both '
-                        'phones need this on.'
-                    : 'Off. Everything comes from your steps and the radio, '
-                        'which drifts further from the last time you met.',
-              ),
-              secondary: const Icon(Icons.satellite_alt),
-            ),
-          ),
-          const SectionGap(),
 
           const SectionHeader(
             title: 'Developer',
@@ -461,7 +435,6 @@ class _NameFieldState extends State<_NameField> {
           onSubmitted: (_) => _commit(),
           decoration: const InputDecoration(
             labelText: 'Your name',
-            helperText: 'Sent to your friend once you are connected.',
             counterText: '',
           ),
         ),

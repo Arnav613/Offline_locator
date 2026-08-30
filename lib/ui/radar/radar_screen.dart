@@ -148,12 +148,13 @@ class _RadarScreenState extends State<RadarScreen>
     // outlived it: the fallback shipped, and this line kept the whole of it
     // switched off in the only screen that draws an arrow. `GlobalLocator`,
     // the `global` tier and the satellite bearing ran in tests and never once
-    // on a phone. The battery argument is still real, so it is now the user's
-    // to make rather than this line's.
-    await _live.start(
-      label: 'session',
-      gps: widget.settings.useSatellites,
-    );
+    // on a phone.
+    //
+    // It was briefly a user setting. That went too: the fallback is the only
+    // source in the app whose error does not grow with the length of the
+    // night, and a switch that turns it off is a switch that makes the app
+    // quietly worse for a battery saving nobody asked for. Always on.
+    await _live.start(label: 'session', gps: true);
     // No `calibrationComplete` is sent any more. It used to fire here when a
     // stored stride measurement existed, to stop the confidence cone opening at
     // the uncalibrated rate; the outdoor walk that produced that measurement is

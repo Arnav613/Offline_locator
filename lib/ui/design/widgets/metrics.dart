@@ -69,13 +69,24 @@ class MetricRow extends StatelessWidget {
             ),
           ),
           const SizedBox(width: Spacing.sm),
-          Text(
-            value,
-            textAlign: TextAlign.right,
-            style: (numeric
-                    ? AppTextStyles.numeric
-                    : theme.textTheme.bodyMedium!)
-                .copyWith(color: valueColor ?? theme.colorScheme.onSurface),
+          // Flexible, and allowed to wrap.
+          //
+          // This was a bare Text, which in a Row is unbounded: it took whatever
+          // width it wanted and the Expanded label had already claimed the
+          // rest, so every value longer than the gap left over overflowed the
+          // card. Diagnostics values are not all short numbers — several are
+          // whole sentences telling the user what the reading is waiting for
+          // ("mark the start, walk the loop, mark the end") — so the fix is to
+          // let them wrap rather than to keep them short.
+          Flexible(
+            child: Text(
+              value,
+              textAlign: TextAlign.right,
+              style: (numeric
+                      ? AppTextStyles.numeric
+                      : theme.textTheme.bodyMedium!)
+                  .copyWith(color: valueColor ?? theme.colorScheme.onSurface),
+            ),
           ),
           if (trailing != null) ...[
             const SizedBox(width: Spacing.xs),
@@ -169,108 +180,6 @@ class StatTile extends StatelessWidget {
           SizedBox(height: 28, child: chart),
         ],
       ],
-    );
-  }
-}
-
-/// A number that moves to its new value instead of jumping.
-///
-/// Not a flourish. Two things happen when a readout jumps: the change is easy
-/// to miss entirely, and when it is caught there is no way to tell a small
-/// correction from a large one without remembering the previous value.
-/// Interpolating makes the *size* of a change visible, which is most of what
-/// someone watching a distance readout is actually reading.
-///
-/// The interpolation is display-only and never feeds anything — what is drawn
-/// mid-transition is not a value the estimator ever produced, and nothing may
-/// treat it as one.
-class AnimatedNumber extends StatelessWidget {
-  final double value;
-
-  /// Formats the interpolated value. Given the tween's current position, not
-  /// the target, so it must tolerate any number in between.
-  final String Function(double) format;
-
-  final TextStyle? style;
-  final Duration duration;
-
-  const AnimatedNumber({
-    super.key,
-    required this.value,
-    required this.format,
-    this.style,
-    this.duration = Motion.moderate,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: value, end: value),
-      duration: duration,
-      curve: Motion.smooth,
-      builder: (context, v, _) => Text(
-        format(v),
-        style: style ?? AppTextStyles.numeric,
-      ),
-    );
-  }
-}
-
-/// Wraps a value in a brief highlight when it changes.
-///
-/// For counters that tick rarely — steps taken, packets received, rendezvous
-/// count — where the change is the interesting part and the value itself is
-/// not. A flash is legible in peripheral vision; a digit changing is not.
-class FlashOnChange extends StatefulWidget {
-  final Object? trigger;
-  final Color color;
-  final Widget child;
-
-  const FlashOnChange({
-    super.key,
-    required this.trigger,
-    required this.color,
-    required this.child,
-  });
-
-  @override
-  State<FlashOnChange> createState() => _FlashOnChangeState();
-}
-
-class _FlashOnChangeState extends State<FlashOnChange>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(
-    vsync: this,
-    duration: Motion.slow,
-  );
-
-  @override
-  void didUpdateWidget(FlashOnChange old) {
-    super.didUpdateWidget(old);
-    if (old.trigger != widget.trigger) _c.forward(from: 0);
-  }
-
-  @override
-  void dispose() {
-    _c.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _c,
-      builder: (context, child) {
-        final t = 1 - _c.value;
-        return DecoratedBox(
-          decoration: BoxDecoration(
-            color: widget.color.withValues(alpha: 0.22 * t),
-            borderRadius: BorderRadius.circular(Radii.xs),
-          ),
-          child: child,
-        );
-      },
-      child: widget.child,
     );
   }
 }

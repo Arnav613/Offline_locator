@@ -88,7 +88,6 @@ class RelativeEkf {
 
   bool _anchored = false;
   FusionUpdate? _lastUpdate;
-  Micros? _lastUpdateTime;
 
   int _rendezvousCount = 0;
   int _walkTogetherCount = 0;
@@ -180,7 +179,6 @@ class RelativeEkf {
   bool get frameOffsetConfident => frameOffsetSigmaRad < 0.6;
 
   FusionUpdate? get lastUpdate => _lastUpdate;
-  Micros? get lastUpdateTime => _lastUpdateTime;
   int get rendezvousCount => _rendezvousCount;
   int get walkTogetherCount => _walkTogetherCount;
   int get uwbUpdates => _uwbUpdates;
@@ -204,7 +202,6 @@ class RelativeEkf {
     _driftedTo = null;
     _anchored = false;
     _lastUpdate = null;
-    _lastUpdateTime = null;
     _rendezvousCount = 0;
     _walkTogetherCount = 0;
     _uwbUpdates = 0;
@@ -324,7 +321,6 @@ class RelativeEkf {
     _anchored = true;
     _rendezvousCount++;
     _lastUpdate = FusionUpdate.rendezvous;
-    _lastUpdateTime = t;
   }
 
   /// A window of the pair walking side by side, which is the one everyday
@@ -368,7 +364,6 @@ class RelativeEkf {
     _anchored = true;
     _walkTogetherCount++;
     _lastUpdate = FusionUpdate.walkTogether;
-    _lastUpdateTime = t;
     return true;
   }
 
@@ -416,7 +411,6 @@ class RelativeEkf {
     _anchored = true;
     _uwbUpdates++;
     _lastUpdate = FusionUpdate.uwbRange;
-    _lastUpdateTime = t;
     return true;
   }
 
@@ -444,7 +438,6 @@ class RelativeEkf {
     _anchored = true;
     _uwbUpdates++;
     _lastUpdate = FusionUpdate.uwbAzimuth;
-    _lastUpdateTime = t;
     return true;
   }
 
@@ -524,7 +517,6 @@ class RelativeEkf {
 
     _anchored = true;
     _bleUpdates++;
-    _lastUpdateTime = t;
     return true;
   }
 

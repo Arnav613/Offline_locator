@@ -68,16 +68,18 @@ class PairScreen extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: Spacing.xs),
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   Text(
                     'Do this before you go in.',
+                    textAlign: TextAlign.center,
                     style: theme.textTheme.headlineSmall,
                   ),
                   const SizedBox(height: Spacing.xs),
                   Text(
                     'You both tap Find nearby, then check the same digits come '
                     'up on both phones.',
+                    textAlign: TextAlign.center,
                     style: theme.textTheme.bodyMedium
                         ?.copyWith(color: context.mutedColor),
                   ),
@@ -364,9 +366,13 @@ class _Fallback extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ExpansionTile(
         tilePadding: const EdgeInsets.symmetric(horizontal: Spacing.sm),
-        title: const Text('Cannot find each other?'),
+        title: const Text(
+          'Cannot find each other?',
+          textAlign: TextAlign.center,
+        ),
         subtitle: Text(
           'Pair with a QR code instead',
+          textAlign: TextAlign.center,
           style: Theme.of(context)
               .textTheme
               .bodySmall

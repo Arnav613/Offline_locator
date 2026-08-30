@@ -88,7 +88,6 @@ class HeadingTracker {
   double _offset = 0;
   double _offsetSigma = double.infinity;
 
-  Micros? _lastCorrection;
   Micros _now = 0;
 
   Vec3? _lastField;
@@ -167,7 +166,6 @@ class HeadingTracker {
 
   MagGateResult get lastGateResult => _lastGate;
   int get acceptedSamples => _accepted;
-  int get evaluatedSamples => _evaluated;
 
   double? get acceptRate => _evaluated == 0 ? null : _accepted / _evaluated;
 
@@ -374,7 +372,6 @@ class HeadingTracker {
       _datumSigma,
       _offsetSigma * (1 - config.magDifferentialGain),
     );
-    _lastCorrection = e.t;
   }
 
   /// Adopts the phone's current facing as local north.
@@ -410,7 +407,6 @@ class HeadingTracker {
     _offsetSigma = sigma;
     _datumSigma = sigma;
     _aligned = true;
-    _lastCorrection = t;
     _now = math.max(_now, t);
 
     final attitude = _attitude;
@@ -451,15 +447,11 @@ class HeadingTracker {
     _adoptDatum(headingRad + rawYaw, sigma ?? config.correctedSigma, t);
   }
 
-  Duration? timeSinceCorrection(Micros now) =>
-      _lastCorrection == null ? null : Duration(microseconds: now - _lastCorrection!);
-
   void reset() {
     _rawYaw = null;
     _attitude = null;
     _offset = 0;
     _offsetSigma = double.infinity;
-    _lastCorrection = null;
     _lastField = null;
     _stableSince = null;
     _lastGate = MagGateResult.noAttitude;

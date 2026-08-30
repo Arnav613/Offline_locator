@@ -269,8 +269,6 @@ class GpsTruth {
 
   List<GpsSample> get samples => List.unmodifiable(_samples);
 
-  int get fixCount => _samples.length;
-
   int get usableCount {
     var n = 0;
     for (final s in _samples) {
@@ -278,8 +276,6 @@ class GpsTruth {
     }
     return n;
   }
-
-  GpsSample? get lastFix => _samples.isEmpty ? null : _samples.last;
 
   /// Records a fix against the estimator's contemporaneous state.
   void add(

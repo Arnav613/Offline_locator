@@ -34,9 +34,9 @@ import '../design/design.dart';
 /// numbers they are about.
 ///
 /// What survives is the single claim worth making up front, which is also the
-/// only one that is hard to believe. The drawings those pages used are still in
-/// `illustrations.dart`, unreferenced, rather than deleted along with the
-/// argument they illustrated.
+/// only one that is hard to believe. The drawings those pages used were kept
+/// unreferenced in `illustrations.dart` for a while, and have since been
+/// deleted along with the argument they illustrated; they are in git history.
 class OnboardingScreen extends StatefulWidget {
   /// Called once the permissions are in hand, or once the user has chosen to
   /// carry on without them.
@@ -175,39 +175,30 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                   }
                   setState(() => _page = i);
                 },
+                // Each page carries its own way forward, directly under the
+                // thing it is asking about. The footer this replaces held one
+                // button for three pages, which meant the action for a single
+                // line of text sat an entire screen away from it.
                 itemBuilder: (context, i) => switch (i) {
-                  _ when i < _intro.length => _IntroPage(page: _intro[i]),
-                  _ when i == _namePage => _NamePage(controller: _name),
-                  // The action lives in the persistent footer below rather
-                  // than on the page, so the button does not move when the
-                  // permission state changes the page's height.
-                  _ => _PermissionsPage(status: _status, onFix: _request),
-                },
-              ),
-            ),
-            _ProgressRail(count: _pageCount, active: _page),
-            const SizedBox(height: Spacing.md),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                  Spacing.lg, 0, Spacing.lg, Spacing.lg),
-              child: onLastPage
-                  ? _PermissionAction(
+                  _ when i < _intro.length =>
+                    _IntroPage(page: _intro[i], onNext: _next),
+                  _ when i == _namePage =>
+                    _NamePage(controller: _name, onNext: _next),
+                  _ => _PermissionsPage(
                       status: _status,
                       asking: _asking,
-                      onRequest: _request,
+                      onFix: _request,
                       onDone: () {
                         widget.onName(_name.text.trim());
                         widget.onDone();
                       },
-                    )
-                  : FilledButton(
-                      onPressed: _next,
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size.fromHeight(52),
-                      ),
-                      child: const Text('Next'),
                     ),
+                },
+              ),
             ),
+            const SizedBox(height: Spacing.sm),
+            _ProgressRail(count: _pageCount, active: _page),
+            const SizedBox(height: Spacing.md),
           ],
         ),
       ),
@@ -234,7 +225,10 @@ class _Page {
 class _IntroPage extends StatelessWidget {
   final _Page page;
 
-  const _IntroPage({required this.page});
+  /// The page's own Next button, sitting directly under the claim it follows.
+  final VoidCallback onNext;
+
+  const _IntroPage({required this.page, required this.onNext});
 
   @override
   Widget build(BuildContext context) {
@@ -260,8 +254,35 @@ class _IntroPage extends StatelessWidget {
             style: theme.textTheme.bodyMedium
                 ?.copyWith(color: context.mutedColor),
           ),
+          const SizedBox(height: Spacing.lg),
+          _NextButton(onPressed: onNext),
         ],
       ),
+    );
+  }
+}
+
+/// The button that moves onboarding forward, wherever it appears.
+///
+/// Small and centred, and under the sentence it follows rather than pinned to
+/// the bottom of the screen. A full-width bar at the foot of a page holding one
+/// line of text reads as the page's subject; this reads as what it is, which is
+/// the way on.
+class _NextButton extends StatelessWidget {
+  final VoidCallback? onPressed;
+  final String label;
+
+  const _NextButton({required this.onPressed, this.label = 'Next'});
+
+  @override
+  Widget build(BuildContext context) {
+    return FilledButton(
+      onPressed: onPressed,
+      style: FilledButton.styleFrom(
+        minimumSize: const Size(132, 44),
+        padding: const EdgeInsets.symmetric(horizontal: Spacing.lg),
+      ),
+      child: Text(label),
     );
   }
 }
@@ -280,8 +301,9 @@ class _IntroPage extends StatelessWidget {
 /// thing they installed the app to do.
 class _NamePage extends StatelessWidget {
   final TextEditingController controller;
+  final VoidCallback onNext;
 
-  const _NamePage({required this.controller});
+  const _NamePage({required this.controller, required this.onNext});
 
   @override
   Widget build(BuildContext context) {
@@ -293,14 +315,7 @@ class _NamePage extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text('What should we call you?', style: theme.textTheme.headlineSmall),
-          const SizedBox(height: Spacing.sm),
-          Text(
-            'Your friend\'s phone shows this instead of "your friend". It is '
-            'sent to them once you are connected, and to nobody else.',
-            style: theme.textTheme.bodyMedium
-                ?.copyWith(color: context.mutedColor),
-          ),
-          const SizedBox(height: Spacing.xl),
+          const SizedBox(height: Spacing.lg),
           TextField(
             controller: controller,
             textCapitalization: TextCapitalization.words,
@@ -314,12 +329,8 @@ class _NamePage extends StatelessWidget {
               counterText: '',
             ),
           ),
-          const SizedBox(height: Spacing.sm),
-          Text(
-            'You can skip this and set it later in Settings.',
-            style:
-                theme.textTheme.bodySmall?.copyWith(color: context.mutedColor),
-          ),
+          const SizedBox(height: Spacing.lg),
+          Align(child: _NextButton(onPressed: onNext)),
         ],
       ),
     );
@@ -328,16 +339,26 @@ class _NamePage extends StatelessWidget {
 
 class _PermissionsPage extends StatelessWidget {
   final PermissionStatus status;
+  final bool asking;
 
-  /// Grants from the row itself, rather than only from the footer.
+  /// Grants from the row itself, rather than only from the action below.
   ///
-  /// The footer button asks for everything at once, which is right when nothing
-  /// has been granted yet and useless in the state that actually strands
-  /// people: one of the two allowed, the other refused, and a single button
-  /// that does not say which one it is about.
+  /// The action asks for everything at once, which is right when nothing has
+  /// been granted yet and useless in the state that actually strands people:
+  /// one of the two allowed, the other refused, and a single button that does
+  /// not say which one it is about.
   final VoidCallback onFix;
 
-  const _PermissionsPage({required this.status, required this.onFix});
+  /// Leaves onboarding — either because the permissions are in hand, or
+  /// because the user has chosen to go on without them.
+  final VoidCallback onDone;
+
+  const _PermissionsPage({
+    required this.status,
+    required this.asking,
+    required this.onFix,
+    required this.onDone,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -351,21 +372,11 @@ class _PermissionsPage extends StatelessWidget {
           textAlign: TextAlign.center,
           style: theme.textTheme.headlineMedium,
         ),
-        const SizedBox(height: Spacing.xs),
-        Text(
-          'Both fail quietly if you refuse them — the app would simply look '
-          'like it never finds anyone. So: what they are for.',
-          textAlign: TextAlign.center,
-          style:
-              theme.textTheme.bodyMedium?.copyWith(color: context.mutedColor),
-        ),
         const SizedBox(height: Spacing.lg),
         AppCard(
           child: _PermissionRow(
             icon: Icons.bluetooth,
             title: 'Bluetooth',
-            why: 'The only way the two phones reach each other once you are '
-                'inside. Nothing identifying is broadcast.',
             state: status.bluetooth,
             onFix: onFix,
           ),
@@ -375,10 +386,6 @@ class _PermissionsPage extends StatelessWidget {
           child: _PermissionRow(
             icon: Icons.my_location,
             title: 'Location',
-            why: 'Lets the two of you fall back on satellites while you can '
-                'still see the sky. Android also requires it to scan for '
-                'Bluetooth at all. It is never uploaded — there is nowhere to '
-                'upload it to.',
             state: status.location,
             onFix: onFix,
           ),
@@ -402,6 +409,17 @@ class _PermissionsPage extends StatelessWidget {
             ),
           ),
         ],
+        const SizedBox(height: Spacing.lg),
+        // On the page with the cards rather than pinned below them, so all
+        // three pages put the way forward in the same place. The cost is that
+        // the button moves when the permission state changes the page's
+        // height; the page scrolls, so it is never pushed out of reach.
+        _PermissionAction(
+          status: status,
+          asking: asking,
+          onRequest: onFix,
+          onDone: onDone,
+        ),
         const SizedBox(height: Spacing.md),
       ],
     );
@@ -426,25 +444,21 @@ class _PermissionAction extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (status.ready) {
-      return FilledButton(
-        onPressed: onDone,
-        style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
-        child: const Text('Continue'),
-      );
+      return Align(child: _NextButton(onPressed: onDone, label: 'Continue'));
     }
     if (status.canRequest) {
-      return FilledButton(
-        onPressed: asking ? null : onRequest,
-        style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
-        child: Text(asking ? 'Waiting…' : 'Allow and continue'),
+      return Align(
+        child: _NextButton(
+          onPressed: asking ? null : onRequest,
+          label: asking ? 'Waiting…' : 'Allow',
+        ),
       );
     }
     return Column(
       children: [
-        FilledButton(
+        _NextButton(
           onPressed: Permissions.openSettings,
-          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
-          child: const Text('Open Settings'),
+          label: 'Open Settings',
         ),
         const SizedBox(height: Spacing.xs),
         // Deliberately available. Without Bluetooth there is no peer, but the
@@ -463,7 +477,6 @@ class _PermissionAction extends StatelessWidget {
 class _PermissionRow extends StatelessWidget {
   final IconData icon;
   final String title;
-  final String why;
   final PermissionState state;
 
   /// Requests this permission, or opens Settings when it can no longer be
@@ -473,7 +486,6 @@ class _PermissionRow extends StatelessWidget {
   const _PermissionRow({
     required this.icon,
     required this.title,
-    required this.why,
     required this.state,
     this.onFix,
   });
@@ -526,12 +538,6 @@ class _PermissionRow extends StatelessWidget {
                   ],
                 ],
               ),
-              const SizedBox(height: Spacing.xxs),
-              Text(
-                why,
-                style: theme.textTheme.bodySmall
-                    ?.copyWith(color: context.mutedColor),
-              ),
               // Only where there is something the user can do. A granted
               // permission and one this phone does not have are both finished
               // states, and offering an action on either teaches people that
@@ -582,16 +588,18 @@ class _ProgressRail extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: Spacing.lg),
+      padding: const EdgeInsets.symmetric(horizontal: Spacing.xl),
       child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
         children: [
           for (var i = 0; i < count; i++)
-            Expanded(
+            SizedBox(
+              width: 28,
               child: AnimatedContainer(
                 duration: Motion.moderate,
                 curve: Motion.standard,
-                height: Strokes.thick,
-                margin: const EdgeInsets.symmetric(horizontal: 3),
+                height: Strokes.thin,
+                margin: const EdgeInsets.symmetric(horizontal: 2),
                 decoration: BoxDecoration(
                   color: i <= active
                       ? theme.colorScheme.primary

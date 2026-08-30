@@ -219,17 +219,6 @@ class GlobalRelative {
   /// Whether this fix can point as well as measure.
   bool get hasBearing => vectorLocal != null;
 
-  /// Whether the separation is smaller than its own one-sigma — i.e. whether
-  /// this measurement can tell the peer apart from arm's length at all.
-  ///
-  /// Two fixes each good to 20 m that land 30 m apart have *not* measured a
-  /// 30 m separation. They have measured "somewhere between touching and about
-  /// sixty metres", and 30 is merely the middle of it. Printing that middle as a
-  /// distance is the one way this source lies, because the reader has no way to
-  /// know the number was never distinguishable from zero — which is exactly what
-  /// two phones sitting side by side indoors will produce.
-  bool get separationIndistinct => distanceM < separationSigmaM;
-
   /// Bearing to the peer, radians clockwise from **true** north. Unlike every
   /// other bearing in the app this one is absolute, and it is the only one that
   /// survives the two phones never having been aligned.
@@ -310,13 +299,8 @@ class GlobalLocator {
   double? _selfResidualM;
   double? _peerResidualM;
 
-  int _selfFixes = 0;
   int _peerFixes = 0;
 
-  /// Fixes seen from each end, including ones too poor to use. Counted so a
-  /// session where the global tier never engaged can be told apart from one
-  /// where the peer was never sending fixes at all.
-  int get selfFixCount => _selfFixes;
   int get peerFixCount => _peerFixes;
 
   /// The tangent plane both phones' fixes are projected onto, or null before the
@@ -386,13 +370,11 @@ class GlobalLocator {
   /// no attempt is made to fit anything cleverer than a line.
   double? get peerResidualM => _peerResidualM;
 
-  GlobalFix? get lastSelfFix => _selfFix;
   GlobalFix? get lastPeerFix => _peerFix;
 
   /// Records one of our own fixes, with what the estimator believed at the same
   /// instant — which is what makes the pair fittable.
   void addSelf(GpsEvent e, {required Vec2 estimate}) {
-    _selfFixes++;
     if (!_usable(e.accuracyM)) return;
 
     _plane ??= LocalTangentPlane.at(e.latitude, e.longitude);

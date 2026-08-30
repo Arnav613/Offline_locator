@@ -124,7 +124,6 @@ class MisalignmentEstimator {
   Micros _now = 0;
   int _carryChanges = 0;
   CarryChangeReason? _lastReason;
-  Micros? _lastCarryChange;
 
   /// Coherent samples refused because the travel axis had a line but not yet a
   /// direction. Read alongside [sampleCount]: a session dominated by these is
@@ -193,7 +192,6 @@ class MisalignmentEstimator {
   /// less trustworthy than the step count alone suggests.
   int get carryChanges => _carryChanges;
   CarryChangeReason? get lastCarryChangeReason => _lastReason;
-  Micros? get lastCarryChange => _lastCarryChange;
 
   /// Heading sigma to charge while the estimate is not usable, or null when it
   /// is. Widens the confidence cone during reconvergence instead of letting the
@@ -384,7 +382,6 @@ class MisalignmentEstimator {
   void _declareCarryChange(Micros t, CarryChangeReason reason) {
     _carryChanges++;
     _lastReason = reason;
-    _lastCarryChange = t;
     _long.reset();
     _shiftedAt = null;
 
@@ -423,7 +420,6 @@ class MisalignmentEstimator {
     _now = 0;
     _carryChanges = 0;
     _lastReason = null;
-    _lastCarryChange = null;
     _ambiguousSamples = 0;
   }
 }

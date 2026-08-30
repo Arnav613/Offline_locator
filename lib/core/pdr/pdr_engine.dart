@@ -99,9 +99,6 @@ class PdrEngine {
   /// scale error — is measured from.
   Vec2 _origin = Vec2.zero;
 
-  final List<Step> _calibrationSteps = [];
-  bool _collectingCalibration = false;
-
   PdrEngine({
     PdrConfig? config,
     double expectedFieldUt = 48.0,
@@ -169,10 +166,6 @@ class PdrEngine {
   /// The smoothed skew that decision rests on. Negative once resolved.
   double? get travelSkew => _travel.smoothedSkew;
 
-  /// How consistently recent windows agreed on a direction, in [0, 1]. This is
-  /// the gate, not the skew's size — see [TravelDirectionConfig.minSkewAgreement].
-  double get travelSkewAgreement => _travel.skewAgreement;
-
   /// Steps that were judged to be carrying the user somewhere. The gap between
   /// this and [stepCount] is almost entirely dancing.
   int get displacingSteps => _displacingSteps;
@@ -193,18 +186,6 @@ class PdrEngine {
   /// footfalls, and a replay that cannot tell them apart cannot attribute a
   /// bearing error to either.
   bool get misalignmentFast => _misalignment.usingFastLane;
-  double get misalignmentFastConfidence => _misalignment.fastConfidence;
-  int get misalignmentFastSampleCount => _misalignment.fastSampleCount;
-
-  /// Travel direction implied by the most recent footfall's braking impulse, for
-  /// the debug screen and for scoring the seed against the converged estimate.
-  ImpulseEstimate? get lastImpulse => _lastImpulse;
-
-  /// Coherent samples discarded because the sway and surge axes were too close
-  /// in size to tell apart. Read alongside [misalignmentSampleCount]: a session
-  /// where this dominates is one where the principal-axis method has nothing to
-  /// say about the carry, which is a different diagnosis from slow convergence.
-  int get misalignmentAmbiguousSamples => _misalignment.ambiguousSamples;
 
   /// How many times the phone is judged to have been moved to a new carry, and
   /// why the last one fired.
@@ -218,11 +199,9 @@ class PdrEngine {
       _mayApplyMisalignment && _misalignment.isConfident;
 
   MotionState get motionState => _classifier.state;
-  MotionFeatures? get motionFeatures => _classifier.features;
   double? get heading => _heading.heading;
   double get headingSigma => _heading.sigma;
   bool get headingConfident => _heading.isConfident;
-  bool get headingAligned => _heading.isAligned;
 
   /// Adopts the phone's current facing as the session's local north. Returns
   /// false if there is no attitude yet, so the caller can report the failure
@@ -231,8 +210,6 @@ class PdrEngine {
 
   double? get magAcceptRate => _heading.acceptRate;
   MagGateResult get lastMagGate => _heading.lastGateResult;
-  double get stepLengthK => _stepLength.k;
-  bool get stepLengthCalibrated => _stepLength.isCalibrated;
 
   /// One-sigma positional uncertainty, metres.
   ///
@@ -272,7 +249,6 @@ class PdrEngine {
     if (step == null) return null;
 
     _stepCount++;
-    if (_collectingCalibration) _calibrationSteps.add(step);
 
     // The direction the phone points is used as the direction of travel, which
     // is only true while it is carried facing forward.
@@ -450,25 +426,6 @@ class PdrEngine {
 
   // --- Calibration ----------------------------------------------------------
 
-  /// Starts collecting steps for step-length calibration. Called at the
-  /// beginning of the outdoor walk.
-  void beginCalibration() {
-    _collectingCalibration = true;
-    _calibrationSteps.clear();
-  }
-
-  /// Ends calibration, solving the step-length gain against a GPS-measured
-  /// distance. Returns whether the solved value was plausible enough to adopt.
-  bool endCalibration({required double knownDistanceM}) {
-    _collectingCalibration = false;
-    final ok = _stepLength.calibrate(
-      knownDistanceM: knownDistanceM,
-      steps: List.of(_calibrationSteps),
-    );
-    _calibrationSteps.clear();
-    return ok;
-  }
-
   /// Pins the heading to a known absolute value. The outdoor walk supplies this
   /// from GPS course-over-ground; Phase 5 will also supply it from UWB bearing.
   void applyAbsoluteHeading(double headingRad, {required Micros t, double? sigma}) =>
@@ -502,7 +459,5 @@ class PdrEngine {
     _origin = Vec2.zero;
     _stepCount = 0;
     _displacingSteps = 0;
-    _calibrationSteps.clear();
-    _collectingCalibration = false;
   }
 }

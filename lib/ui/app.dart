@@ -60,6 +60,14 @@ class _RootState extends State<_Root> {
 
   AppSettings _settings = const AppSettings();
 
+  /// Whether the file has been read yet.
+  ///
+  /// [_Flow] decides on its first frame whether to show onboarding, and that
+  /// decision now comes out of the settings file — so it must not be built
+  /// against the defaults and then corrected, which would flash the
+  /// introduction at everybody who already has an install.
+  bool _loaded = false;
+
   @override
   void initState() {
     super.initState();
@@ -68,7 +76,12 @@ class _RootState extends State<_Root> {
 
   Future<void> _restore() async {
     final settings = await _store.load();
-    if (mounted) setState(() => _settings = settings);
+    if (mounted) {
+      setState(() {
+        _settings = settings;
+        _loaded = true;
+      });
+    }
   }
 
   Future<void> _update(AppSettings settings) async {
@@ -88,7 +101,9 @@ class _RootState extends State<_Root> {
       // second copy of every surface in the product to serve twenty minutes of
       // its life, and it is gone.
       theme: AppTheme.dark(),
-      home: _Flow(settings: _settings, onSettingsChanged: _update),
+      home: _loaded
+          ? _Flow(settings: _settings, onSettingsChanged: _update)
+          : const Scaffold(body: Center(child: CircularProgressIndicator())),
     );
   }
 }
@@ -129,6 +144,14 @@ class _FlowState extends State<_Flow> {
   /// show and would be a screen with no way off it.
   _Stage _settingsFrom = _Stage.home;
 
+  /// The name onboarding last reported, held until it leaves.
+  ///
+  /// Onboarding writes the name and then finishes, both synchronously, and
+  /// `widget.settings` does not update between the two — so the second write
+  /// would be built on settings that predate the first and would drop the name
+  /// on the floor. Kept here and folded into the final write instead.
+  String? _pendingName;
+
   @override
   void initState() {
     super.initState();
@@ -145,6 +168,11 @@ class _FlowState extends State<_Flow> {
     if (!mounted) return;
     setState(() {
       _peers = peers;
+      // Onboarding is shown once per install and never again, off a stored
+      // flag rather than off "this phone knows nobody" — which was the same
+      // answer for a fresh install and for someone who has just removed their
+      // last friend, and only one of those wants the introduction.
+      //
       // A phone that knows somebody lands on the hub, not on the radar.
       //
       // Pairings still survive the app being killed, which was the point of the
@@ -154,7 +182,11 @@ class _FlowState extends State<_Flow> {
       // radar starts when the user asks for it, because starting a session —
       // radios, sensors, wake lock — should happen because someone wanted it
       // and not because they opened an app.
-      _stage = peers.isEmpty ? _Stage.onboarding : _Stage.home;
+      _stage = !widget.settings.onboarded
+          ? _Stage.onboarding
+          : peers.isEmpty
+              ? _Stage.pairing
+              : _Stage.home;
     });
   }
 
@@ -279,9 +311,20 @@ class _FlowState extends State<_Flow> {
         ),
       _Stage.onboarding => OnboardingScreen(
           userName: widget.settings.userName,
-          onName: (name) =>
-              widget.onSettingsChanged(widget.settings.copyWith(userName: name)),
-          onDone: () => setState(() => _stage = _Stage.pairing),
+          onName: (name) {
+            _pendingName = name;
+            widget.onSettingsChanged(
+                widget.settings.copyWith(userName: name));
+          },
+          onDone: () {
+            // Marked done on the way out rather than on the way in, so a user
+            // who kills the app mid-introduction still gets it next launch.
+            widget.onSettingsChanged(widget.settings.copyWith(
+              userName: _pendingName,
+              onboarded: true,
+            ));
+            setState(() => _stage = _Stage.pairing);
+          },
         ),
       _Stage.pairing => PairScreen(
           onPaired: _onPaired,

@@ -3,41 +3,17 @@ import 'package:offline_location/session/app_settings.dart';
 
 void main() {
   group('AppSettings', () {
-    test('satellites are on unless the user turns them off', () {
-      // The default decides whether the fallback exists for anyone who never
-      // opens Settings, which is most people. It was effectively `false` for
-      // the whole life of the app — not as a default but as a hard-coded
-      // `gps: false` in the radar screen — and the entire GNSS path was dead
-      // because of it.
-      expect(const AppSettings().useSatellites, isTrue);
-    });
-
-    test('survives a round trip', () {
-      const settings = AppSettings(
-        useImperial: true,
-        haptics: false,
-        showDiagnostics: false,
-        useSatellites: false,
-      );
-
-      final restored = AppSettings.fromJson(settings.toJson());
-
-      expect(restored.useImperial, isTrue);
-      expect(restored.haptics, isFalse);
-      expect(restored.showDiagnostics, isFalse);
-      expect(restored.useSatellites, isFalse);
-    });
-
-    test('a v2 file with a theme choice still reads, minus the choice', () {
-      // The app had a light theme and a three-way Appearance toggle; it has
-      // neither now. A settings file from that version still parses, and the
-      // dead key is simply not read back — which is worth a test because the
-      // tempting alternative, failing the parse on an unknown field, would wipe
-      // every other preference the user had set.
+    test('a v3 file with a satellite choice still reads, minus the choice', () {
+      // `useSatellites` was a user setting for one version. It is gone — the
+      // satellite fallback is the only source whose error does not grow with
+      // the night, so a switch that turned it off only ever made the app
+      // quietly worse. A file from that version still parses and the dead key
+      // is simply not read back, which is worth a test because the tempting
+      // alternative — failing the parse on an unknown field — would wipe every
+      // other preference the user had set.
       final old = AppSettings.fromJson(const {
-        'v': 2,
+        'v': 3,
         'userName': 'Arnav',
-        'themeMode': 'light',
         'useImperial': true,
         'haptics': false,
         'showDiagnostics': false,
@@ -48,37 +24,83 @@ void main() {
       expect(old.useImperial, isTrue);
       expect(old.haptics, isFalse);
       expect(old.showDiagnostics, isFalse);
-      expect(old.useSatellites, isFalse);
     });
 
-    test('a settings file written before this option reads as on', () {
-      // The upgrade path. Someone already running the app has a settings.json
-      // with no such key, and the fallback should switch itself on for them
-      // rather than staying invisibly off for the one user who cannot tell the
-      // difference between "off" and "never existed".
+    test('survives a round trip', () {
+      const settings = AppSettings(
+        useImperial: true,
+        haptics: false,
+        showDiagnostics: false,
+        onboarded: true,
+      );
+
+      final restored = AppSettings.fromJson(settings.toJson());
+
+      expect(restored.useImperial, isTrue);
+      expect(restored.haptics, isFalse);
+      expect(restored.showDiagnostics, isFalse);
+      expect(restored.onboarded, isTrue);
+    });
+
+    test('a v2 file with a theme choice still reads, minus the choice', () {
+      // The app had a light theme and a three-way Appearance toggle; it has
+      // neither now. A settings file from that version still parses, and the
+      // dead key is simply not read back.
       final old = AppSettings.fromJson(const {
-        'v': 1,
-        'themeMode': 'dark',
-        'useImperial': false,
-        'haptics': true,
-        'showDiagnostics': true,
+        'v': 2,
+        'userName': 'Arnav',
+        'themeMode': 'light',
+        'useImperial': true,
+        'haptics': false,
+        'showDiagnostics': false,
       });
 
-      expect(old.useSatellites, isTrue);
+      expect(old.userName, 'Arnav');
+      expect(old.useImperial, isTrue);
+      expect(old.haptics, isFalse);
+      expect(old.showDiagnostics, isFalse);
     });
 
     test('copyWith leaves the others alone', () {
-      const settings = AppSettings(useSatellites: true, haptics: false);
-      final off = settings.copyWith(useSatellites: false);
+      const settings = AppSettings(haptics: false);
+      final on = settings.copyWith(showDiagnostics: false);
 
-      expect(off.useSatellites, isFalse);
-      expect(off.haptics, isFalse);
+      expect(on.showDiagnostics, isFalse);
+      expect(on.haptics, isFalse);
+    });
+  });
+
+  group('the onboarding flag', () {
+    test('a fresh install has not been onboarded', () {
+      // No settings file at all, which is the state `SettingsStore.load`
+      // returns the defaults for. This is the one case that must show the
+      // introduction.
+      expect(const AppSettings().onboarded, isFalse);
     });
 
-    test('a malformed file does not lose the fallback', () {
-      // Defaults are a perfectly good answer to an unreadable settings file,
-      // and the right default here is on.
-      expect(AppSettings.fromJson(const {}).useSatellites, isTrue);
+    test('a malformed or empty file reads as a fresh install', () {
+      expect(AppSettings.fromJson(const {}).onboarded, isFalse);
+    });
+
+    test('an existing install is not made to sit through it again', () {
+      // The upgrade path, and the reason the fallback is not simply `false`:
+      // anyone with a settings file predating this flag has been through
+      // onboarding — having a file is the proof — and replaying the
+      // introduction on their next launch would be the only thing they notice
+      // about the update.
+      final old = AppSettings.fromJson(const {
+        'v': 3,
+        'userName': 'Arnav',
+        'haptics': true,
+      });
+
+      expect(old.onboarded, isTrue);
+    });
+
+    test('round-trips once set', () {
+      final restored =
+          AppSettings.fromJson(const AppSettings(onboarded: true).toJson());
+      expect(restored.onboarded, isTrue);
     });
   });
 
@@ -103,7 +125,6 @@ void main() {
         'useImperial': true,
         'haptics': false,
         'showDiagnostics': false,
-        'useSatellites': false,
       };
       final restored = AppSettings.fromJson(v1);
       expect(restored.userName, '');
