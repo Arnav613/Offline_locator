@@ -36,6 +36,7 @@ sealed class Event {
       PeerPacketEvent.tag => PeerPacketEvent.fromJson(t, j),
       PeerGpsEvent.tag => PeerGpsEvent.fromJson(t, j),
       UwbEvent.tag => UwbEvent.fromJson(t, j),
+      RelayedPeerEvent.tag => RelayedPeerEvent.fromJson(t, j),
       UserActionEvent.tag => UserActionEvent.fromJson(t, j),
       final unknown => throw FormatException('Unknown event kind "$unknown"'),
     };
@@ -418,6 +419,92 @@ class UwbEvent extends Event with PeerScoped {
 
 /// Something the user did. Recorded in the log so a replay reproduces the same
 /// corrections at the same moments as the live session.
+/// A friend's position, forwarded to us by another member of the group.
+///
+/// [peerId] is who this is **about** — the origin — and [viaPeerId] is who
+/// handed it to us. Both matter: the first says which filter it belongs to, the
+/// second says whose frame [position] is expressed in, and getting them the
+/// wrong way round would place a friend at the relay's own position.
+///
+/// [position] is in the **relayer's** local frame, not ours and not the
+/// origin's. Composing it into ours needs our filter for the relayer, which is
+/// why that happens in the engine rather than here. See `RelayFrame` for why
+/// the relay re-expresses rather than forwarding the original packet.
+class RelayedPeerEvent extends Event with PeerScoped {
+  static const tag = 'relay';
+
+  /// Who the position is about.
+  @override
+  final PeerId peerId;
+
+  /// Who forwarded it to us.
+  final PeerId viaPeerId;
+
+  /// The origin's own packet sequence number — the de-duplication key. Authored
+  /// by the person this is about, so two relays forwarding the same observation
+  /// are recognisably doing that. See [RelayRouter].
+  final int sequence;
+
+  /// How many links this crossed to reach us.
+  final int hops;
+
+  /// Where they are, in the relayer's frame.
+  final Vec2 position;
+
+  final double sigmaM;
+
+  /// How old the observation was when it arrived, accumulated hop by hop.
+  ///
+  /// Never an absolute timestamp: the phones stamp their events with their own
+  /// monotonic uptimes and share no clock base at all, so elapsed time is the
+  /// only part of the origin's timing that transfers. Same argument as
+  /// [PeerGpsEvent.ageMicros].
+  final Micros ageMicros;
+
+  const RelayedPeerEvent(
+    super.t, {
+    required this.peerId,
+    required this.viaPeerId,
+    required this.sequence,
+    required this.position,
+    required this.sigmaM,
+    this.hops = 1,
+    this.ageMicros = 0,
+  });
+
+  @override
+  String get kind => tag;
+
+  @override
+  Map<String, dynamic> toJson() => {
+        't': t,
+        'e': tag,
+        'p': peerId.value,
+        'via': viaPeerId.value,
+        'q': sequence,
+        'h': hops,
+        'x': position.x,
+        'y': position.y,
+        'sg': sigmaM,
+        'age': ageMicros,
+      };
+
+  static RelayedPeerEvent fromJson(Micros t, Map<String, dynamic> j) =>
+      RelayedPeerEvent(
+        t,
+        peerId: PeerId(j['p'] as String),
+        viaPeerId: PeerId(j['via'] as String),
+        sequence: (j['q'] as num).toInt(),
+        hops: (j['h'] as num?)?.toInt() ?? 1,
+        position: Vec2(
+          (j['x'] as num).toDouble(),
+          (j['y'] as num).toDouble(),
+        ),
+        sigmaM: (j['sg'] as num).toDouble(),
+        ageMicros: (j['age'] as num?)?.toInt() ?? 0,
+      );
+}
+
 /// Something the user did to, or about, one particular friend.
 ///
 /// [peerId] is meaningful for the corrections that assert a geometry —

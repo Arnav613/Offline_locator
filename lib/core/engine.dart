@@ -17,6 +17,7 @@ import 'gnss/global_locator.dart';
 import 'model.dart';
 import 'pdr/heading_tracker.dart';
 import 'pdr/pdr_engine.dart';
+import 'relay.dart';
 import 'peer_track.dart';
 import 'truth/gps_truth.dart';
 import 'types.dart';
@@ -258,6 +259,8 @@ class Engine implements SelfView {
         _track(event.peerId).onPeerGps(event);
       case UwbEvent():
         _track(event.peerId).onUwb(event);
+      case RelayedPeerEvent():
+        _onRelayed(event);
       case UserActionEvent():
         _onUserAction(event);
     }
@@ -402,6 +405,72 @@ class Engine implements SelfView {
     // code: nothing GPS measures may reach the estimator, or the truth track
     // stops being independent of the estimate it scores.
   }
+
+  /// A friend's position, forwarded by another member of the group.
+  ///
+  /// ## The composition, which is the whole of this method
+  ///
+  /// The relay stated the position in **its own** frame. We hold that frame —
+  /// it is our filter for the relay — so placing the origin costs one
+  /// composition:
+  ///
+  ///     origin_from_us = relay_from_us + rotate(origin_from_relay, theta_relay)
+  ///
+  /// Nothing here can be done without an anchored filter for the relay. A friend
+  /// forwarded by somebody we ourselves cannot place is a vector in a frame we
+  /// have no transform for, and the honest response is to drop it rather than to
+  /// draw it somewhere: the failure of relaying a stranger's stranger is that
+  /// the answer is arbitrary, not that it is noisy.
+  ///
+  /// The uncertainty adds in quadrature — our uncertainty about the relay, plus
+  /// theirs about the origin, plus [RelayRouter.perHopSigmaM] for each frame
+  /// transform that has been composed along the way. The last of those is an
+  /// assumption and is marked as one where it is defined.
+  void _onRelayed(RelayedPeerEvent e) {
+    if (e.peerId == PeerId.solo) return;
+
+    final via = _tracks[e.viaPeerId];
+    if (via == null || !via.fusion.anchored) {
+      _relayedUnplaceable++;
+      return;
+    }
+
+    final relayFromUs = via.fusion.relativePosition;
+    final originFromUs =
+        relayFromUs + e.position.rotated(via.fusion.frameOffsetRad);
+
+    final sigma = math.sqrt(
+      via.fusion.positionSigmaM * via.fusion.positionSigmaM +
+          e.sigmaM * e.sigmaM,
+    );
+
+    if (_track(e.peerId).applyRelayed(
+      e.t,
+      originFromUs,
+      sigmaM: RelayRouter.inflatedSigma(sigma, e.hops),
+      hops: e.hops,
+      sequence: e.sequence,
+      via: e.viaPeerId,
+    )) {
+      _relayedApplied++;
+    } else {
+      _relayedRefused++;
+    }
+  }
+
+  /// Relayed positions we could not place, because we cannot place the person
+  /// who forwarded them.
+  int _relayedUnplaceable = 0;
+
+  /// Relayed positions the filter refused as contradicting what it already
+  /// believed. Counted apart from [_relayedUnplaceable] because they mean
+  /// different things: one is a gap in the mesh, the other is a disagreement.
+  int _relayedRefused = 0;
+  int _relayedApplied = 0;
+
+  int get relayedApplied => _relayedApplied;
+  int get relayedRefused => _relayedRefused;
+  int get relayedUnplaceable => _relayedUnplaceable;
 
   /// Something the user did. The corrections that assert a geometry are aimed
   /// at the friend the action names — standing next to Bob is not evidence

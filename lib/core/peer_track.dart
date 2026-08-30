@@ -297,6 +297,13 @@ class PeerTrack {
 
   void onPeerPacket(PeerPacketEvent e) {
     _peerPackets++;
+    // A friend we can hear first-hand has stopped being a second-hand rumour,
+    // and the screen must stop saying they are one. Cleared here rather than on
+    // link state, because it is the arrival of *their* packet that makes the
+    // relayed copy redundant — a connected link with nothing coming down it is
+    // still a friend we only know about through somebody else.
+    _hops = 0;
+    _relayedVia = null;
     final previous = _previousPeer;
     _peer = e.state;
     _peerLastSeen = e.t;
@@ -987,7 +994,53 @@ class PeerTrack {
       rangeSource: solution.rangeSource,
       bearingSource: solution.bearingSource,
       tier: tierFor(solution),
+      hops: _hops,
       lastSeen: _peerLastSeen,
     );
+  }
+
+  // --- Relayed ---------------------------------------------------------------
+
+  /// How many links the last accepted position for this friend crossed.
+  ///
+  /// Zero once we hear from them directly, and it goes back to zero the moment
+  /// a first-hand packet arrives — a friend who walks into range stops being a
+  /// second-hand rumour, and the screen has to stop saying they are one.
+  int get hops => _hops;
+  int _hops = 0;
+
+  /// Who forwarded the last relayed position, so the screen can say "via Bob".
+  PeerId? get relayedVia => _relayedVia;
+  PeerId? _relayedVia;
+
+  /// The origin's sequence number on the last relayed position we applied.
+  int? get lastRelaySequence => _lastRelaySequence;
+  int? _lastRelaySequence;
+
+  /// Applies a position that reached us through somebody else.
+  ///
+  /// [position] is already in **our** frame: the composition through the
+  /// relay's filter is done by the engine, which is the only place that holds
+  /// both filters. See `Engine._onRelayed`.
+  bool applyRelayed(
+    Micros t,
+    Vec2 position, {
+    required double sigmaM,
+    required int hops,
+    required int sequence,
+    required PeerId via,
+  }) {
+    final applied = fusion.updateRelayedPosition(t, position, sigmaM: sigmaM);
+    if (!applied) return false;
+
+    _hops = hops;
+    _relayedVia = via;
+    _lastRelaySequence = sequence;
+    _peerLastSeen = t;
+    // Deliberately not fed to [stepsOnly]. That filter answers "what do the
+    // steps alone say", and a relayed position is somebody else's radio, three
+    // people's dead reckoning and a composition — everything the shadow filter
+    // exists to exclude.
+    return true;
   }
 }

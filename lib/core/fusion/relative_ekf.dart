@@ -24,6 +24,14 @@ enum FusionUpdate {
 
   /// BLE signal strength at touching distance, applied as a position reset.
   bleProximity,
+
+  /// A position for this peer forwarded by another member of the group.
+  ///
+  /// Worth naming separately from every other source rather than folding into
+  /// one of them, because it is the only one whose error depends on somebody
+  /// else's phone. The screen says "via Bob" off the back of this, and a user
+  /// who has been told that can reason about a dot that looks wrong.
+  relayed,
 }
 
 /// The 3-state relative filter: where the peer is, and how the two phones'
@@ -561,6 +569,58 @@ class RelativeEkf {
     _p[7] = 0;
     _p[8] = sigmaRad * sigmaRad;
   }
+
+  /// A position for this peer that reached us through somebody else.
+  ///
+  /// [measured] is already in **our** frame: whoever forwarded it stated it in
+  /// theirs, and the composition through our filter for *them* has been done
+  /// before this is called. See [RelayFrame] for why the relay re-expresses
+  /// rather than passing the original packet along.
+  ///
+  /// Gated on innovation, which a rendezvous deliberately is not, and the
+  /// difference is who is asserting it. A rendezvous is a person saying "we are
+  /// standing together", and a filter that argues with that is a filter the user
+  /// cannot correct. This is a second-hand estimate carrying at least two other
+  /// people's drift, and a confident filter has every right to refuse it — a
+  /// relayed fix that would teleport a friend across a venue is far more likely
+  /// to be a stale composition than a discovery.
+  ///
+  /// Returns whether the update was applied, so the caller can count refusals
+  /// rather than silently doing nothing.
+  ///
+  /// Note it can anchor a filter that nothing else has: a friend nobody here has
+  /// ever stood beside has no other way to appear at all, and refusing to place
+  /// them until they walk over is refusing the one thing the relay is for. The
+  /// gate only has an opinion once there is a belief to contradict.
+  bool updateRelayedPosition(
+    Micros t,
+    Vec2 measured, {
+    required double sigmaM,
+    double? gateSigmas,
+  }) {
+    if (!measured.x.isFinite || !measured.y.isFinite) return false;
+    if (!sigmaM.isFinite || sigmaM <= 0) return false;
+
+    if (_anchored) {
+      final gate = gateSigmas ?? config.bleGateSigmas;
+      final spread = math.sqrt(
+        positionSigmaM * positionSigmaM + sigmaM * sigmaM,
+      );
+      final innovation = (measured - Vec2(_dx, _dy)).norm;
+      if (innovation > gate * spread) return false;
+    }
+
+    _updatePosition(measured, sigmaM);
+    _anchored = true;
+    _lastUpdate = FusionUpdate.relayed;
+    _relayUpdates++;
+    return true;
+  }
+
+  int _relayUpdates = 0;
+
+  /// Positions accepted from a relay.
+  int get relayUpdates => _relayUpdates;
 
   /// Re-expresses everything this filter holds in a local frame that has just
   /// rotated by [delta] radians.
