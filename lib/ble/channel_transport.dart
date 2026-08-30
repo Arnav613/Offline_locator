@@ -63,15 +63,28 @@ class ChannelBleTransport implements BleTransport {
   Future<void> connect(String deviceId) =>
       _method.invokeMethod('connect', {'device': deviceId});
 
+  // The `device` key is omitted rather than sent as null when the caller did
+  // not name a link, so a native side that predates several links at once sees
+  // exactly the arguments it always did and keeps working against a pairwise
+  // session. See [BleTransport] for what the parameter means.
   @override
-  Future<void> disconnect() => _method.invokeMethod('disconnect');
+  Future<void> disconnect({String? deviceId}) => _method.invokeMethod(
+        'disconnect',
+        {'device': ?deviceId},
+      );
 
   @override
-  Future<void> send(Uint8List packet) =>
-      _method.invokeMethod('send', {'packet': packet});
+  Future<void> send(Uint8List packet, {String? deviceId}) =>
+      _method.invokeMethod('send', {
+        'packet': packet,
+        'device': ?deviceId,
+      });
 
   @override
-  Future<void> requestRssi() => _method.invokeMethod('requestRssi');
+  Future<void> requestRssi({String? deviceId}) => _method.invokeMethod(
+        'requestRssi',
+        {'device': ?deviceId},
+      );
 
   @override
   Future<void> dispose() => _method.invokeMethod('dispose');

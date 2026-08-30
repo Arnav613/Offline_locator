@@ -175,7 +175,16 @@ enum ControlFrameType {
   /// is applied on arrival: the merge is order-independent and idempotent, so a
   /// page that never lands costs only the members it carried and only until the
   /// next contact.
-  groupRoster(9);
+  groupRoster(9),
+
+  /// One member's position, forwarded by somebody who can see them. See
+  /// [RelayFrame].
+  ///
+  /// The frame carries the *relayer's* estimate expressed in the relayer's own
+  /// frame, not the original packet — a packet states its author's position in
+  /// their own local frame, which means nothing to anybody who has not stood
+  /// beside them.
+  relayedState(10);
 
   const ControlFrameType(this.wireValue);
   final int wireValue;

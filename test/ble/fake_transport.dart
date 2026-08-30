@@ -59,23 +59,36 @@ class FakeBleTransport implements BleTransport {
   Future<void> connect(String deviceId) async {
     calls.add('connect($deviceId)');
     connectedTo = deviceId;
+    connected.add(deviceId);
   }
 
   @override
-  Future<void> disconnect() async {
-    calls.add('disconnect');
-    connectedTo = null;
+  Future<void> disconnect({String? deviceId}) async {
+    calls.add(deviceId == null ? 'disconnect' : 'disconnect($deviceId)');
+    if (deviceId == null || deviceId == connectedTo) connectedTo = null;
+    connected.remove(deviceId);
   }
 
   @override
-  Future<void> send(Uint8List packet) async {
-    calls.add('send');
+  Future<void> send(Uint8List packet, {String? deviceId}) async {
+    calls.add(deviceId == null ? 'send' : 'send($deviceId)');
     if (failSends) throw StateError('link down');
     sent.add(packet);
+    (sentTo[deviceId ?? connectedTo ?? ''] ??= []).add(packet);
   }
 
   @override
-  Future<void> requestRssi() async => calls.add('requestRssi');
+  Future<void> requestRssi({String? deviceId}) async =>
+      calls.add(deviceId == null ? 'requestRssi' : 'requestRssi($deviceId)');
+
+  /// Every device [connect] was called for and [disconnect] has not undone.
+  ///
+  /// Kept alongside [connectedTo] rather than replacing it: a pairwise test
+  /// asks "am I connected", a group test asks "to how many, and which".
+  final Set<String> connected = {};
+
+  /// Packets sent, split by which link they went down.
+  final Map<String, List<Uint8List>> sentTo = {};
 
   @override
   Future<void> dispose() async {

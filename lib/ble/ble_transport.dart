@@ -105,7 +105,22 @@ class BleConnectionChanged extends BleTransportEvent {
   final int? mtu;
   final BleRole? role;
 
-  const BleConnectionChanged(super.t, {required this.phase, this.mtu, this.role});
+  /// Which link this is about.
+  ///
+  /// Null on a build — or a platform path — that has only ever had one. Every
+  /// connection-scoped event carries this now, because a phone in a group holds
+  /// several links at once and an event that cannot say which one it belongs to
+  /// would be applied to whichever peer happened to be first in the map. See
+  /// [BleTransport].
+  final String? deviceId;
+
+  const BleConnectionChanged(
+    super.t, {
+    required this.phase,
+    this.mtu,
+    this.role,
+    this.deviceId,
+  });
 }
 
 /// Coarse GATT lifecycle, kept separate from the engine's [LinkState] because
@@ -115,7 +130,11 @@ enum BleLinkPhase { idle, advertising, scanning, connecting, ready, disconnected
 /// Bytes arrived from the peer. Not yet decoded — the codec runs in Dart.
 class BlePacketReceived extends BleTransportEvent {
   final Uint8List data;
-  const BlePacketReceived(super.t, this.data);
+
+  /// Which link the bytes arrived on. See [BleConnectionChanged.deviceId].
+  final String? deviceId;
+
+  const BlePacketReceived(super.t, this.data, {this.deviceId});
 }
 
 /// A signal-strength sample on the live connection.
@@ -124,7 +143,11 @@ class BlePacketReceived extends BleTransportEvent {
 /// touching, which gates the rendezvous reset. Never for distance.
 class BleRssiSample extends BleTransportEvent {
   final int rssi;
-  const BleRssiSample(super.t, this.rssi);
+
+  /// Which link the reading was taken on. See [BleConnectionChanged.deviceId].
+  final String? deviceId;
+
+  const BleRssiSample(super.t, this.rssi, {this.deviceId});
 }
 
 /// The native layer reported a failure. Surfaced rather than swallowed: a link
@@ -151,6 +174,20 @@ class BleTransportError extends BleTransportEvent {
 /// `LinkManager`, where they are testable against a fake without two phones and
 /// a nightclub. The native side only does the things that genuinely cannot be
 /// done in Dart.
+///
+/// ## Several links at once
+///
+/// A phone in a group holds a link to more than one friend, so every
+/// connection-scoped operation and event names the link it belongs to. The
+/// parameter is **optional throughout**, and omitting it means "the only link
+/// there is" — which keeps a pairwise session, and every test written for one,
+/// working exactly as before.
+///
+/// The platform sets the ceiling here rather than this app: Android will hold
+/// roughly seven concurrent GATT connections and iOS is no more generous, which
+/// is why a group larger than that depends on relaying to stay connected at all
+/// and why `Group.maxMembers` is where it is. Choosing *which* links to hold is
+/// policy and therefore lives in Dart — see `GroupLink`.
 abstract class BleTransport {
   Future<BleAvailability> availability();
 
@@ -169,17 +206,19 @@ abstract class BleTransport {
   /// Connects as central to a device previously reported by [BlePeerDiscovered].
   Future<void> connect(String deviceId);
 
-  Future<void> disconnect();
+  /// Drops one link, or every link when [deviceId] is omitted.
+  Future<void> disconnect({String? deviceId});
 
   /// Sends one state packet to the peer. Fire and forget — BLE notifications
   /// are unacknowledged at this layer, and the sequence number in the packet is
   /// what detects loss.
-  Future<void> send(Uint8List packet);
+  /// Sends to one link, or to the only link when [deviceId] is omitted.
+  Future<void> send(Uint8List packet, {String? deviceId});
 
   /// Requests a signal strength reading; the answer arrives as a
   /// [BleRssiSample] rather than a return value, because on Android it is an
   /// asynchronous GATT callback.
-  Future<void> requestRssi();
+  Future<void> requestRssi({String? deviceId});
 
   Future<void> dispose();
 }
