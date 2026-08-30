@@ -128,6 +128,68 @@ void main() {
     });
   });
 
+  /// One friend can be in as many groups as you like, and the two facts about
+  /// them are kept apart on purpose: the *pairing* is one thing, and their
+  /// membership of each group is another, minted per group. A friend is never
+  /// "in a group" globally, which is what makes the same person in three groups
+  /// three independent rosters rather than one shared identity to keep in step.
+  group('one friend in several groups', () {
+    test('the same pairing can be invited into every one of them', () async {
+      final pub = await manager.create(name: 'the pub');
+      final work = await manager.create(name: 'work');
+
+      // Different member ids for the same human, because each group mints its
+      // own. Sharing one across groups would let anybody in either group
+      // recognise them in the other.
+      await manager.invite(pub.id, _m(2), name: 'bob');
+      await manager.invite(work.id, _m(9), name: 'bob');
+
+      expect(manager.byId(pub.id)!.others.map((m) => m.name), ['bob']);
+      expect(manager.byId(work.id)!.others.map((m) => m.name), ['bob']);
+    });
+
+    test('an invitation to one group is not an invitation to the other',
+        () async {
+      final pub = await manager.create(name: 'the pub');
+      final work = await manager.create(name: 'work');
+      await manager.recordInvitation(pub.id, 'peer-1');
+
+      expect(manager.byId(pub.id)!.pendingInvitations(), hasLength(1));
+      expect(manager.byId(work.id)!.pendingInvitations(), isEmpty);
+    });
+
+    /// Leaving one group must not touch the others, and it must not touch the
+    /// pairing either — the friend is still a friend.
+    test('leaving one leaves the rest alone', () async {
+      final pub = await manager.create(name: 'the pub');
+      final work = await manager.create(name: 'work');
+      await manager.invite(pub.id, _m(2), name: 'bob');
+      await manager.invite(work.id, _m(9), name: 'bob');
+
+      await manager.leave(pub.id);
+      await manager.forget(pub.id);
+
+      expect(manager.byId(pub.id), isNull);
+      expect(manager.byId(work.id)!.others.map((m) => m.name), ['bob']);
+    });
+
+    test('all of it survives a reload', () async {
+      final pub = await manager.create(name: 'the pub');
+      final work = await manager.create(name: 'work');
+      await manager.invite(pub.id, _m(2), name: 'bob');
+      await manager.invite(work.id, _m(9), name: 'bob');
+
+      final reloaded = GroupManager(
+        store: GroupStore(directory: () async => temp.path),
+      );
+      await reloaded.load();
+      expect(reloaded.groups, hasLength(2));
+      expect(reloaded.byId(pub.id)!.others.map((m) => m.name), ['bob']);
+      expect(reloaded.byId(work.id)!.others.map((m) => m.name), ['bob']);
+      reloaded.dispose();
+    });
+  });
+
   group('joining and invitations', () {
     test('joining mints our own identity rather than taking one offered', () async {
       final key = SessionKey(Uint8List.fromList(List.generate(32, (i) => i)));

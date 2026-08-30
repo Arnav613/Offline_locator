@@ -9,7 +9,6 @@ import '../session/live_session.dart';
 import '../session/paired_session.dart';
 import 'design/design.dart';
 import 'group/group_screen.dart';
-import 'home/home_screen.dart';
 import 'onboarding/onboarding_screen.dart';
 import 'pairing/pair_screen.dart';
 import 'radar/radar_screen.dart';
@@ -22,29 +21,34 @@ import 'settings/settings_screen.dart';
 /// of them is reachable by deep link. A router would add a way to arrive at the
 /// radar with no session, which is a state that must not exist.
 ///
-/// The hub and the settings screen were added to it rather than being pushed as
-/// routes, for the same reason. The invariant "you cannot see the radar without
+/// The landing and settings screens were added to it rather than being pushed
+/// as routes, for the same reason. The invariant "you cannot see the radar without
 /// a pairing" is enforced by [_FlowState._active] being set in the same
 /// `setState` as every transition into [radar], rather than by every route
 /// guarding itself.
 enum _Stage {
   /// Reading the stored pairings and settings off disk. Brief, but not
-  /// instantaneous, and flashing the pairing screen at someone who is already
-  /// paired is worse than a spinner.
+  /// instantaneous, and flashing an empty friend list at someone who has three
+  /// is worse than a spinner.
   loading,
 
   onboarding,
-  pairing,
 
-  /// The hub: who this phone knows, and the button that goes and finds one of
-  /// them. The launch destination whenever any pairing exists.
+  /// The landing screen: pair with somebody, make a group, or tap a friend you
+  /// already have. The destination on every launch past onboarding.
+  ///
+  /// There used to be a separate hub in front of this holding the friend list
+  /// and the start button. It was a menu between the launcher and both of the
+  /// things people open this app to do, and the only way into groups lived on
+  /// it — so a phone that had not paired yet could never find them. See
+  /// [PairScreen].
   home,
 
   settings,
 
   /// The groups this phone belongs to. Its own stage rather than a section of
-  /// the hub, because making and leaving a group is a different act from going
-  /// to find somebody, and the hub's job is the second one.
+  /// the landing screen, because making and leaving a group is a different act
+  /// from going to find somebody.
   groups,
 
   radar,
@@ -157,10 +161,9 @@ class _FlowState extends State<_Flow> {
 
   /// Where leaving settings goes back to.
   ///
-  /// Settings is reachable from the hub and from the pairing screen, and those
-  /// are different places. Sending everyone to the hub would strand the case
-  /// this exists for: a fresh install has no friends, so the hub has nothing to
-  /// show and would be a screen with no way off it.
+  /// Only [_Stage.home] reaches settings today, so this is one value — kept
+  /// because the stages that can are a product decision that has changed twice
+  /// already, and a field is cheaper to change than a hardcoded destination.
   _Stage _settingsFrom = _Stage.home;
 
   /// The name onboarding last reported, held until it leaves.
@@ -185,8 +188,8 @@ class _FlowState extends State<_Flow> {
   Future<void> _restore() async {
     final peers = await _store.load();
     // Read alongside the pairings rather than when the groups screen opens, so
-    // the hub can offer a group on the first frame instead of growing one a
-    // moment later under the user's thumb.
+    // the landing screen can offer a group on the first frame instead of
+    // growing one a moment later under the user's thumb.
     await _groups.load();
     if (!mounted) return;
     setState(() {
@@ -196,7 +199,8 @@ class _FlowState extends State<_Flow> {
       // answer for a fresh install and for someone who has just removed their
       // last friend, and only one of those wants the introduction.
       //
-      // A phone that knows somebody lands on the hub, not on the radar.
+      // A phone that knows somebody lands on the landing screen with them
+      // listed on it, not on the radar.
       //
       // Pairings still survive the app being killed, which was the point of the
       // old straight-to-radar launch: the process dying is the one failure that
@@ -205,12 +209,9 @@ class _FlowState extends State<_Flow> {
       // radar starts when the user asks for it, because starting a session —
       // radios, sensors, wake lock — should happen because someone wanted it
       // and not because they opened an app.
-      // The hub, whether or not anybody is paired yet. It used to divert to
-      // pairing on an empty list, which made sense when pairing was the only
-      // thing the app did — but the hub now holds the way into groups, and a
-      // fresh install that never reaches it cannot discover that groups exist
-      // at all. An empty hub has something to say for itself; a screen the
-      // user cannot get past does not.
+      // The landing screen, which is the pairing screen: it holds the friend
+      // list, the way into groups, and the pairing button, so there is nothing
+      // for a hub in front of it to add.
       _stage =
           !widget.settings.onboarded ? _Stage.onboarding : _Stage.home;
     });
@@ -268,9 +269,8 @@ class _FlowState extends State<_Flow> {
 
   /// Forgets one friend, destroying the key shared with them.
   ///
-  /// The user stays on the hub however many are left, including none. Being
-  /// thrown onto the pairing screen for tidying up a list is a punishment for
-  /// housekeeping, and the empty hub now says what to do about being empty.
+  /// The user stays where they are however many are left, including none: the
+  /// landing screen simply stops listing them and goes on offering pairing.
   Future<void> _onRemove(String id) async {
     final peers = await _store.remove(id);
     if (!mounted) return;
@@ -394,10 +394,8 @@ class _FlowState extends State<_Flow> {
   /// Leaves settings for wherever it was opened from.
   ///
   /// Goes back where settings was entered from, whatever the peer list did
-  /// while the user was in there. It used to divert to pairing on an empty
-  /// list, because the hub could not be drawn without at least one friend;
-  /// [HomeScreen] now draws an empty state instead, so forgetting your last
-  /// friend in settings simply returns you to a hub that says so.
+  /// while the user was in there — including being emptied, which the landing
+  /// screen handles by not drawing a list.
   void _leaveSettings() {
     setState(() => _stage = _settingsFrom);
   }
@@ -408,9 +406,7 @@ class _FlowState extends State<_Flow> {
     // because none of these stages is a route. Without this, a back press on
     // the radar leaves the app entirely while a session is running.
     return PopScope(
-      // The hub is the root now, so backing out of it leaves the app — which is
-      // what a back press on a root screen should do, and what the pairing
-      // screen used to be responsible for.
+      // The landing screen is the root, so backing out of it leaves the app.
       canPop: _stage == _Stage.onboarding || _stage == _Stage.home,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
@@ -419,11 +415,7 @@ class _FlowState extends State<_Flow> {
             _leaveSettings();
           case _Stage.radar:
             setState(() => _stage = _Stage.home);
-          // Pairing is reachable from the hub now that a phone can add a second
-          // friend, so backing out of it has somewhere to go — unless it was
-          // entered with nobody known, which is the case `canPop` lets through.
           case _Stage.groups:
-          case _Stage.pairing:
             setState(() => _stage = _Stage.home);
           case _:
             break;
@@ -452,25 +444,18 @@ class _FlowState extends State<_Flow> {
               userName: _pendingName,
               onboarded: true,
             ));
-            setState(() => _stage = _Stage.pairing);
+            setState(() => _stage = _Stage.home);
           },
         ),
-      _Stage.pairing => PairScreen(
+
+      _Stage.home => PairScreen(
+          peers: _peers,
           onPaired: _onPaired,
           userName: widget.settings.userName,
-          onOpenSettings: () => _openSettings(from: _Stage.pairing),
-          onBack: () => setState(() => _stage = _Stage.home),
-        ),
-      _Stage.home => HomeScreen(
-          peers: _peers,
-          active: _active,
-          settings: widget.settings,
-          onSelect: (peer) => setState(() => _active = peer),
           onStart: (peer) => setState(() {
             _active = peer;
             _stage = _Stage.radar;
           }),
-          onAddFriend: () => setState(() => _stage = _Stage.pairing),
           onOpenSettings: () => _openSettings(from: _Stage.home),
           onOpenGroups: () => setState(() => _stage = _Stage.groups),
           groupCount: _groups.groups.length,
@@ -501,7 +486,7 @@ class _FlowState extends State<_Flow> {
           peers: _peers,
           onRenamePeer: _onRename,
           onRemovePeer: _onRemove,
-          onAddFriend: () => setState(() => _stage = _Stage.pairing),
+          onAddFriend: () => setState(() => _stage = _Stage.home),
           // Same destination the back gesture takes, wired explicitly because
           // iOS has no back gesture to offer here — a stage is not a route.
           onBack: _leaveSettings,
