@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'group_frame.dart';
 import 'packet_codec.dart';
 
 /// Wire format for the name a phone's owner goes by, carried as a
@@ -88,20 +89,7 @@ class PeerNameFrame {
   }
 
   /// The longest prefix of [text] whose UTF-8 encoding is within
-  /// [maxNameBytes], cut between characters.
-  static String _fit(String text) {
-    if (utf8.encode(text).length <= maxNameBytes) return text;
-
-    // By runes, not by code units: a surrogate pair split down the middle is
-    // exactly the broken output this exists to avoid, and `String.substring`
-    // works in code units.
-    final runes = text.runes.toList();
-    var end = runes.length;
-    while (end > 0) {
-      final candidate = String.fromCharCodes(runes.take(end));
-      if (utf8.encode(candidate).length <= maxNameBytes) return candidate;
-      end--;
-    }
-    return '';
-  }
+  /// [maxNameBytes], cut between characters. See [fitUtf8], which every frame
+  /// carrying display text now shares.
+  static String _fit(String text) => fitUtf8(text, maxNameBytes);
 }

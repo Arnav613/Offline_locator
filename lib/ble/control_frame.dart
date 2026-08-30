@@ -156,7 +156,26 @@ enum ControlFrameType {
   /// confirmation would let the phone that never looked at its screen adopt a
   /// key agreed with an impostor, which is the entire thing the code exists to
   /// prevent.
-  pairConfirm(7);
+  pairConfirm(7),
+
+  /// The shared key of a group, plus the sender's member id and the group's
+  /// name. See [GroupInviteFrame].
+  ///
+  /// Sent only over a pairwise link that has already authenticated, which is
+  /// what makes handing over a key acceptable without a second key agreement —
+  /// the recipient is provably the friend. It is also the one moment a group's
+  /// key is on the air; everything after it is authenticated with a key a
+  /// listener would have had to be present to catch.
+  groupInvite(8),
+
+  /// One page of who is in the group. See [GroupRosterFrame].
+  ///
+  /// Gossiped on contact rather than requested, and paged because a full roster
+  /// does not fit in the 272 bytes the 4-bit fragment index allows. Each page
+  /// is applied on arrival: the merge is order-independent and idempotent, so a
+  /// page that never lands costs only the members it carried and only until the
+  /// next contact.
+  groupRoster(9);
 
   const ControlFrameType(this.wireValue);
   final int wireValue;
