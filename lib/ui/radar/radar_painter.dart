@@ -60,6 +60,15 @@ class RadarPainter extends CustomPainter {
   /// honours the user's unit setting without knowing what that setting is.
   final String Function(double metres)? formatDistance;
 
+  /// Everybody else in the group.
+  ///
+  /// Empty in a pairwise session, which is why nothing about the single-friend
+  /// dial changes: the arrow, the hero number and the caption are all still
+  /// about [readout] alone. These are drawn *behind* it, smaller and unlabelled
+  /// with advice, because they answer "who else is around" and not "where do I
+  /// walk". See [RadarDot].
+  final List<RadarDot> others;
+
   const RadarPainter({
     required this.readout,
     required this.accent,
@@ -69,6 +78,7 @@ class RadarPainter extends CustomPainter {
     this.arrival = 0,
     this.labelStyle,
     this.formatDistance,
+    this.others = const [],
   });
 
   bool get stale => readout.stale;
@@ -86,7 +96,13 @@ class RadarPainter extends CustomPainter {
     // The metre value of the outermost ring. Null when there is no usable
     // distance, in which case the rings are drawn unlabelled and mean only
     // "here, and further away than here".
-    final scaleM = _scale(readout.distanceM);
+    //
+    // Scaled to the *furthest* friend rather than to the focused one. A dial
+    // sized for the person you are walking to would pin everybody beyond them
+    // to the outer ring, where four friends at 40, 80 and 200 m all read as
+    // "far", and the one who is genuinely across the venue stops being
+    // distinguishable from the one just past your target.
+    final scaleM = _scale(_furthest());
 
     _paintSweep(canvas, centre, radius);
     _paintRings(canvas, centre, radius, scaleM);
@@ -100,10 +116,84 @@ class RadarPainter extends CustomPainter {
 
     _paintCone(canvas, centre, radius, bearing);
     if (readout.pointing) _paintArrow(canvas, centre, radius, bearing);
+    // Behind the focused friend, so the one the arrow is about is never
+    // obscured by somebody standing between you on the dial.
+    _paintOthers(canvas, centre, radius, scaleM);
     _paintPeer(canvas, centre, radius, bearing, scaleM);
     if (readout.together) _paintArrival(canvas, centre, radius);
 
     _paintSelf(canvas, centre);
+  }
+
+  /// The distance the dial has to reach to hold everybody.
+  double? _furthest() {
+    var furthest = readout.distanceM;
+    for (final dot in others) {
+      if (dot.focused || !dot.drawable) continue;
+      final d = dot.distanceM!;
+      if (furthest == null || d > furthest) furthest = d;
+    }
+    return furthest;
+  }
+
+  /// Everybody who is not the friend the arrow is about.
+  ///
+  /// A dot that cannot be placed is not drawn at all rather than drawn
+  /// somewhere neutral: a mark on a dial is a claim about a direction, and the
+  /// honest thing to do without one is to say nothing. The list of who is
+  /// present, placed or not, belongs in text under the dial where it can say
+  /// *why*.
+  void _paintOthers(
+    Canvas canvas,
+    Offset centre,
+    double radius,
+    double? scaleM,
+  ) {
+    if (scaleM == null) return;
+
+    for (final dot in others) {
+      if (dot.focused || !dot.drawable) continue;
+
+      final r = (dot.distanceM! / scaleM).clamp(0.0, 1.0) * radius;
+      final at = centre + _polar(dot.relativeBearing!, r);
+
+      // A relayed friend carries at least two other people's drift, and the
+      // sigma it arrives with already says so — see `RelayRouter.inflatedSigma`.
+      // Drawing the halo from that number is what makes "further away through
+      // more people" look vaguer instead of merely smaller.
+      final sigmaPx =
+          (dot.sigmaM.isFinite ? dot.sigmaM / scaleM : 1.0) * radius;
+      final blur = sigmaPx.clamp(3.0, radius * 0.5);
+
+      final colour = dot.stale ? dim : (peer ?? accent);
+      canvas.drawCircle(
+        at,
+        blur,
+        Paint()
+          ..color = colour.withValues(alpha: 0.14)
+          ..maskFilter = MaskFilter.blur(BlurStyle.normal, blur * 0.8),
+      );
+      canvas.drawCircle(
+        at,
+        3.5,
+        Paint()
+          ..style = PaintingStyle.fill
+          // Dimmer than the focused friend, and hollow when relayed: the ring
+          // is the visual shorthand for "this reached you through somebody
+          // else", paired with the name and the via-line under the dial.
+          ..color = colour.withValues(alpha: dot.relayed ? 0.45 : 0.75),
+      );
+      if (dot.relayed) {
+        canvas.drawCircle(
+          at,
+          6,
+          Paint()
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1
+            ..color = colour.withValues(alpha: 0.4),
+        );
+      }
+    }
   }
 
   /// A round outer-ring value that comfortably contains the estimate.
@@ -391,5 +481,26 @@ class RadarPainter extends CustomPainter {
       old.arrival != arrival ||
       old.accent != accent ||
       old.dim != dim ||
-      old.peer != peer;
+      old.peer != peer ||
+      !_sameDots(old.others, others);
+
+  /// Compared field by field rather than by identity, because the dots are
+  /// rebuilt from a fresh snapshot on every frame and would otherwise never
+  /// compare equal — which would repaint the dial continuously and defeat the
+  /// point of having a [shouldRepaint] at all.
+  static bool _sameDots(List<RadarDot> a, List<RadarDot> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].id != b[i].id ||
+          a[i].relativeBearing != b[i].relativeBearing ||
+          a[i].distanceM != b[i].distanceM ||
+          a[i].sigmaM != b[i].sigmaM ||
+          a[i].hops != b[i].hops ||
+          a[i].stale != b[i].stale ||
+          a[i].focused != b[i].focused) {
+        return false;
+      }
+    }
+    return true;
+  }
 }

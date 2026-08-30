@@ -236,6 +236,30 @@ class _RadarScreenState extends State<RadarScreen>
     _maybeBuzzOnDegrade(state.tier);
   }
 
+  /// Everybody else in the group, as dots.
+  ///
+  /// Empty in a pairwise session — [EngineState.peers] holds only the solo
+  /// friend, who is also the focused one, and a dot for them would be a second
+  /// mark on top of the one the arrow already points at.
+  ///
+  /// Names come from the live roster rather than from the pairing, because a
+  /// group holds people this phone may never have paired with; anybody the
+  /// roster has not named yet gets the neutral fallback, which is better on a
+  /// dial than a hex id.
+  List<RadarDot> _dots(EngineState state) {
+    final group = _live.liveGroup;
+    if (group == null) return const [];
+
+    return RadarDot.from(
+      state,
+      names: {
+        for (final m in group.roster)
+          if (m.name.isNotEmpty) PeerId(m.id.value): m.name,
+      },
+      focus: _live.engine?.focused.id,
+    );
+  }
+
   /// Buzzes when the tier degrades and *stays* degraded.
   ///
   /// The dwell is new and the tier is why. It now names where the arrow's
@@ -397,6 +421,7 @@ class _RadarScreenState extends State<RadarScreen>
                               settings: widget.settings,
                               sweep: _clock.value,
                               onTap: _openDetails,
+                              others: _dots(state),
                             ),
                     ),
             ),

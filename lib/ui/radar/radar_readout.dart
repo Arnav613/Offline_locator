@@ -453,3 +453,108 @@ class RadarReadout {
     return '${d.inHours}h';
   }
 }
+
+/// One friend, as a dot on the dial.
+///
+/// ## Why this is not just another [RadarReadout]
+///
+/// A readout answers "where do I walk", and there is one of those however many
+/// friends are on screen: one arrow, one hero number, one caption, all about
+/// whoever the user is currently looking for. This answers "who else is around
+/// and roughly where", which is a weaker question with a weaker answer, and
+/// conflating the two would put four arrows on a dial and let the user follow
+/// whichever one they happened to read.
+///
+/// So a dot carries no arrow, no caption and no advice. If it cannot be placed
+/// it is not drawn, because a dot at an invented bearing is the one mistake
+/// here that a user acts on.
+class RadarDot {
+  final PeerId id;
+
+  /// What to call them. Falls back to something neutral rather than to an id: a
+  /// hex string on a dial is worse than "a friend".
+  final String name;
+
+  /// Where they are relative to the way the phone is facing, radians clockwise.
+  ///
+  /// Null when they cannot be placed — no anchor, or a friend relayed by
+  /// somebody we ourselves cannot place. See [drawable].
+  final double? relativeBearing;
+
+  final double? distanceM;
+
+  /// One-sigma on the position, metres. Drawn as the size of the halo, so a
+  /// vague friend is visibly a vague friend.
+  final double sigmaM;
+
+  /// How many links their position crossed to reach us. Zero is first-hand.
+  final int hops;
+
+  /// Their packets have stopped arriving and this is the last thing we knew.
+  final bool stale;
+
+  /// Whether this is the friend the arrow and the hero number are about.
+  final bool focused;
+
+  const RadarDot({
+    required this.id,
+    required this.name,
+    required this.relativeBearing,
+    required this.distanceM,
+    required this.sigmaM,
+    this.hops = 0,
+    this.stale = false,
+    this.focused = false,
+  });
+
+  /// Whether there is enough here to put a mark on the dial.
+  ///
+  /// Both halves or neither. A distance with no direction is not a point, and
+  /// placing it at an arbitrary bearing would invent the one number a user acts
+  /// on — the same rule [EngineState.relativePosition] follows, applied to the
+  /// thing that draws it.
+  bool get drawable =>
+      relativeBearing != null && distanceM != null && distanceM!.isFinite;
+
+  /// Whether to say how this friend's position reached us.
+  ///
+  /// Only when it came through somebody else. A first-hand position needs no
+  /// explanation and labelling every dot would bury the one label that matters.
+  bool get relayed => hops > 0;
+
+  /// Every friend the session knows about, as dots.
+  ///
+  /// [names] maps a friend to what to call them; anybody missing from it gets
+  /// the fallback. [focus] is whoever the arrow is about, and is excluded from
+  /// nothing — the focused friend is a dot like the others, drawn differently.
+  static List<RadarDot> from(
+    EngineState state, {
+    Map<PeerId, String> names = const {},
+    PeerId? focus,
+    String fallbackName = 'a friend',
+  }) {
+    final dots = <RadarDot>[];
+    for (final entry in state.peers.entries) {
+      final solution = entry.value;
+      final bearing = solution.bearingRad;
+
+      dots.add(RadarDot(
+        id: entry.key,
+        name: names[entry.key] ?? fallbackName,
+        // Relative to our own facing, like [RadarReadout.relativeBearing] and
+        // for the same reason: neither the bearing nor our heading is a
+        // real-world direction, and only the difference between them is
+        // drawable on a dial that does not know where north is.
+        relativeBearing:
+            bearing == null ? null : wrapPi(bearing - state.selfHeading),
+        distanceM: solution.rangeM,
+        sigmaM: solution.sigmaM ?? double.infinity,
+        hops: solution.hops,
+        stale: solution.tier == RangingTier.stale ||
+            solution.tier == RangingTier.lost,
+        focused: entry.key == focus,
+      ));
+    }
+    return dots;
+  }
+}

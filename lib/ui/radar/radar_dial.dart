@@ -29,6 +29,10 @@ class RadarDial extends StatelessWidget {
   /// Whether to show the "Why this estimate?" button under the caption.
   final bool showDetailAction;
 
+  /// Everybody else in the group. Empty in a pairwise session, which is why
+  /// nothing about the single-friend dial changes.
+  final List<RadarDot> others;
+
   const RadarDial({
     super.key,
     required this.readout,
@@ -36,6 +40,7 @@ class RadarDial extends StatelessWidget {
     required this.sweep,
     this.onTap,
     this.showDetailAction = true,
+    this.others = const [],
   });
 
   @override
@@ -67,6 +72,7 @@ class RadarDial extends StatelessWidget {
                     labelStyle: AppTextStyles.numericSmall,
                     formatDistance: (m) =>
                         formatDistance(m, imperial: settings.useImperial),
+                    others: others,
                   ),
                 ),
               ),
