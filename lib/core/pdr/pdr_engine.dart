@@ -208,6 +208,10 @@ class PdrEngine {
   /// rather than let the user believe an alignment happened.
   bool alignHeading(Micros t) => _heading.alignToSharedNorth(t);
 
+  /// Where local north currently points, in the reference frame. Read either
+  /// side of [alignHeading] to learn how far the frame just turned.
+  double get headingOffset => _heading.offset;
+
   double? get magAcceptRate => _heading.acceptRate;
   MagGateResult get lastMagGate => _heading.lastGateResult;
 

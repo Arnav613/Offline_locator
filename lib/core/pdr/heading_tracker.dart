@@ -374,6 +374,13 @@ class HeadingTracker {
     );
   }
 
+  /// Bearing of the reference frame's +y axis in the local frame, radians.
+  ///
+  /// Exposed because redefining local north rotates every relationship measured
+  /// against it, and the caller has to know by how much. See
+  /// `Engine._applyAlignment`.
+  double get offset => _offset;
+
   /// Adopts the phone's current facing as local north.
   ///
   /// The shared frame is defined here and nowhere else: both phones run this at

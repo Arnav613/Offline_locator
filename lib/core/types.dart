@@ -307,3 +307,29 @@ double circularConcentration(Iterable<double> radians, {int harmonic = 1}) {
   }
   return acc.concentration;
 }
+
+/// Which paired phone an event, a filter or a drawn dot belongs to.
+///
+/// Wraps [PairedSession.id] — the first sixteen hex characters of the SHA-256 of
+/// the pairing's session key — so the identifier the radio, the store and the
+/// estimator use is literally the same string. An extension type rather than a
+/// class because it must be free: it is a map key on every peer-scoped event,
+/// and at ten members that is ten filters looked up twice a second.
+///
+/// ## Why [solo] exists
+///
+/// Every event that names a peer used to name it by not having to: there was one
+/// peer, so `_peer` was a field. Logs recorded before this carry no identifier at
+/// all, and a log the replayer cannot open is a walk that stops existing — so a
+/// peer-scoped event decoded without one takes [solo], and a single-peer session
+/// replays byte for byte the way it always did.
+///
+/// It is a real id, not a null in disguise: a session that never joins a group
+/// runs its one track under [solo] and nothing downstream needs a special case.
+extension type const PeerId(String value) implements Object {
+  /// The identifier of the only peer there is, for a pairing that belongs to no
+  /// group and for every log recorded before groups existed.
+  static const PeerId solo = PeerId('solo');
+
+  bool get isSolo => value == solo.value;
+}

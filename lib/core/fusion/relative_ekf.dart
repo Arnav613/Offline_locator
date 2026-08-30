@@ -562,6 +562,56 @@ class RelativeEkf {
     _p[8] = sigmaRad * sigmaRad;
   }
 
+  /// Re-expresses everything this filter holds in a local frame that has just
+  /// rotated by [delta] radians.
+  ///
+  /// Nothing has moved. This is a change of coordinates, forced by the fact that
+  /// aligning with *one* friend redefines this phone's local north — and that
+  /// north is the frame in which every other friend's relative vector and frame
+  /// offset are expressed. Skip it and every other friend's dot swings by the
+  /// angle the alignment gesture turned through, which is a rotation no
+  /// closed-loop test in this project can see. See the mirrored-frame entry in
+  /// the project notes for what that class of bug costs.
+  ///
+  /// [delta] is how far local north itself turned, **clockwise**, in the frame
+  /// it is leaving. Every bearing measured in that frame therefore drops by
+  /// `delta`, which is the single fact the rest of this follows from: the
+  /// relative vector rotates by `-delta`, and the frame offset — subtracted to
+  /// turn a bearing of the peer's into one of ours — grows by `+delta` so that
+  /// the same physical direction still comes out of the subtraction.
+  ///
+  /// The covariance goes through the full similarity transform `R P R^T` rather
+  /// than being reset: the belief is exactly as good as it was a moment ago, and
+  /// discarding correlations that are still true would throw away the loop
+  /// closure that earned them. The rotation block is
+  /// `[[c, -s, 0], [s, c, 0], [0, 0, 1]]` — the third coordinate is an angle,
+  /// which shifts rather than rotates, so its own variance is unchanged while
+  /// its correlations with position rotate with position.
+  void rotateFrameOffset(double delta) {
+    if (delta == 0) return;
+    final c = math.cos(delta);
+    final s = math.sin(delta);
+
+    final dx = _dx * c - _dy * s;
+    final dy = _dx * s + _dy * c;
+    _dx = dx;
+    _dy = dy;
+    _theta = wrapPi(_theta + delta);
+
+    // R P R^T, written out. Read the old matrix before writing any of it back:
+    // every entry below is a function of several of the others.
+    final p00 = _p[0], p01 = _p[1], p02 = _p[2];
+    final p11 = _p[4], p12 = _p[5];
+    final p22 = _p[8];
+
+    _p[0] = c * c * p00 - 2 * c * s * p01 + s * s * p11;
+    _p[1] = _p[3] = (p00 - p11) * c * s + p01 * (c * c - s * s);
+    _p[4] = s * s * p00 + 2 * c * s * p01 + c * c * p11;
+    _p[2] = _p[6] = c * p02 - s * p12;
+    _p[5] = _p[7] = s * p02 + c * p12;
+    _p[8] = p22;
+  }
+
   /// Innovation covariance `h P h^T + r` for a measurement row that has not been
   /// applied yet.
   ///

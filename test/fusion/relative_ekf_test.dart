@@ -653,4 +653,72 @@ void main() {
       expect(f.relativePosition.norm.isFinite, isTrue);
     });
   });
+
+  group('re-expressing the filter in a rotated local frame', () {
+    /// Aligning with one friend redefines this phone's north, and every other
+    /// friend's estimate is written in that north. Nobody moves, so this is a
+    /// change of coordinates and must behave like one.
+    RelativeEkf anchored() {
+      final f = RelativeEkf();
+      f.driftTo(0);
+      f.predictSelf(_leg(0, 10), varianceM2: 1.0);
+      f.updateRendezvous(_sec(1));
+      f.predictPeer(_leg(math.pi / 2, 20), sigmaM: 1.0, dtSeconds: 20);
+      return f;
+    }
+
+    test('the relative vector turns with the axes and keeps its length', () {
+      final f = anchored();
+      final before = f.relativePosition;
+
+      f.rotateFrameOffset(math.pi / 2);
+
+      final after = f.relativePosition;
+      // North turned ninety degrees clockwise, so every bearing measured in the
+      // new frame is ninety degrees lower.
+      expect(after.bearing, closeTo(wrapPi(before.bearing - math.pi / 2), 1e-9));
+      expect(after.norm, closeTo(before.norm, 1e-9));
+    });
+
+    test('the frame offset absorbs exactly the turn', () {
+      final f = anchored();
+      final before = f.frameOffsetRad;
+      f.rotateFrameOffset(0.7);
+      expect(f.frameOffsetRad, closeTo(wrapPi(before + 0.7), 1e-9));
+    });
+
+    /// The point of transforming the covariance rather than resetting it. How
+    /// uncertain the filter is cannot depend on which way the axes point, so
+    /// every rotation-invariant summary of the covariance has to come out
+    /// untouched. If [rotateFrameOffset] had the transform wrong — a swapped
+    /// sign, a dropped cross-term — this is what would catch it, and nothing
+    /// about the position or the offset would look wrong at all.
+    test('how sure the filter is does not depend on where north points', () {
+      final f = anchored();
+      final sigma = f.positionSigmaM;
+      final range = f.rangeSigmaM;
+      final bearing = f.bearingSigmaRad;
+      final offset = f.frameOffsetSigmaRad;
+
+      f.rotateFrameOffset(1.1);
+
+      expect(f.positionSigmaM, closeTo(sigma, 1e-9));
+      expect(f.rangeSigmaM, closeTo(range, 1e-9));
+      expect(f.bearingSigmaRad, closeTo(bearing, 1e-9));
+      expect(f.frameOffsetSigmaRad, closeTo(offset, 1e-9));
+    });
+
+    test('rotating there and back leaves the filter where it started', () {
+      final f = anchored();
+      final position = f.relativePosition;
+      final theta = f.frameOffsetRad;
+
+      f.rotateFrameOffset(0.9);
+      f.rotateFrameOffset(-0.9);
+
+      expect(f.relativePosition.x, closeTo(position.x, 1e-9));
+      expect(f.relativePosition.y, closeTo(position.y, 1e-9));
+      expect(f.frameOffsetRad, closeTo(theta, 1e-9));
+    });
+  });
 }

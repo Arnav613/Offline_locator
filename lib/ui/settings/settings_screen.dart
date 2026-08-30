@@ -156,8 +156,6 @@ class SettingsScreen extends StatelessWidget {
               child: EmptyState(
                 icon: Icons.people_outline,
                 title: 'Nobody yet',
-                message: 'Pair with a phone that is next to you right now. '
-                    'After that you can find each other with no signal at all.',
                 action: onAddFriend == null
                     ? null
                     : ('Pair a phone', onAddFriend!),

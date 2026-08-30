@@ -313,6 +313,24 @@ class EngineState {
 
   final EngineStats stats;
 
+  /// Where every friend is, one entry per friend the session has heard from.
+  ///
+  /// ## Why this exists beside the flat fields and does not replace them
+  ///
+  /// The flat fields — [relativePosition], [tier], [rangeSource] and the rest —
+  /// describe **one** friend: whoever the user is currently looking for. That is
+  /// what the top of the radar screen is about, and it is a single answer by
+  /// nature, because there is one arrow and one distance.
+  ///
+  /// This map is what the radar *draws*: every friend at once, each with their
+  /// own answer and their own honesty about where it came from. A friend who is
+  /// only reachable through someone else appears here with the hops it took and
+  /// a sigma inflated accordingly, so a distant dot is visibly a vaguer dot.
+  ///
+  /// Contains [PeerId.solo] and nothing else for a pairing that belongs to no
+  /// group, so a single-peer session reads the same either way.
+  final Map<PeerId, PeerSolution> peers;
+
   const EngineState({
     required this.now,
     required this.selfCapabilities,
@@ -370,6 +388,7 @@ class EngineState {
     this.lastGpsFixTime,
     this.lastPeerGpsFixTime,
     this.stats = const EngineStats(),
+    this.peers = const {},
   });
 
   /// Whether the vector on screen is being measured from satellites rather than
@@ -462,6 +481,7 @@ class EngineState {
       : Duration(microseconds: now - lastRendezvous!);
 
   EngineState copyWith({
+    Map<PeerId, PeerSolution>? peers,
     Micros? now,
     bool? sessionActive,
     Micros? sessionStart,
@@ -580,6 +600,7 @@ class EngineState {
         lastGpsFixTime: lastGpsFixTime ?? this.lastGpsFixTime,
         lastPeerGpsFixTime: lastPeerGpsFixTime ?? this.lastPeerGpsFixTime,
         stats: stats ?? this.stats,
+        peers: peers ?? this.peers,
       );
 
   @override
@@ -733,4 +754,59 @@ class EngineStats {
 
   @override
   String toString() => 'EngineStats(${toJson()})';
+}
+
+
+/// One friend's answer, as drawn on the radar.
+///
+/// A deliberately small subset of [EngineState]. The flat fields of that class
+/// answer "where is the person I am looking for", in as much detail as the
+/// detail sheet needs; this answers "where is each of them", which is a dot, a
+/// ring and a label. Everything a dot needs and nothing it does not.
+class PeerSolution {
+  final PeerId id;
+
+  /// Where they are, in our local frame. Null when there is no answer — no
+  /// anchor yet, or a friend reachable only through someone we have never
+  /// stood beside. A null here draws no dot, which is the honest thing to do:
+  /// a distance with no direction is not a point, and placing it at an
+  /// arbitrary bearing invents the one number the user acts on.
+  final Vec2? position;
+
+  /// One-sigma on that position, metres. The ring around the dot.
+  final double? sigmaM;
+
+  final double? rangeM;
+  final double? bearingRad;
+
+  final EstimateSource? rangeSource;
+  final EstimateSource? bearingSource;
+
+  final RangingTier tier;
+
+  /// How many links this friend's state crossed to reach us.
+  ///
+  /// Zero for a friend we are connected to directly. One or more for a friend
+  /// whose packets came by way of somebody else — which is not a lesser kind of
+  /// truth but a *staler and more rotated* one, because each hop composes
+  /// another frame transform and adds the time the relay sat on it. Surfaced
+  /// rather than hidden so the screen can say "via Bob" instead of quietly
+  /// drawing a confident dot built on two people's drift.
+  final int hops;
+
+  /// When their last packet reached us, on our clock. Null if never.
+  final Micros? lastSeen;
+
+  const PeerSolution({
+    required this.id,
+    this.position,
+    this.sigmaM,
+    this.rangeM,
+    this.bearingRad,
+    this.rangeSource,
+    this.bearingSource,
+    this.tier = RangingTier.lost,
+    this.hops = 0,
+    this.lastSeen,
+  });
 }

@@ -16,7 +16,13 @@ class EmptyState extends StatelessWidget {
 
   final IconData? icon;
   final String title;
-  final String message;
+
+  /// One line under the title, saying what would fill this space.
+  ///
+  /// Optional. Some empty states are self-evident from their title and the
+  /// button under it, and a sentence explaining what "Nobody yet" means is
+  /// text for its own sake.
+  final String? message;
 
   /// The single thing this state is asking for. Optional: some empty states are
   /// simply waiting and have nothing to offer.
@@ -25,7 +31,7 @@ class EmptyState extends StatelessWidget {
   const EmptyState({
     super.key,
     required this.title,
-    required this.message,
+    this.message,
     this.illustration,
     this.icon,
     this.action,
@@ -58,13 +64,15 @@ class EmptyState extends StatelessWidget {
               textAlign: TextAlign.center,
               style: theme.textTheme.headlineSmall,
             ),
-            const SizedBox(height: Spacing.xs),
-            Text(
-              message,
-              textAlign: TextAlign.center,
-              style: theme.textTheme.bodyMedium
-                  ?.copyWith(color: context.mutedColor),
-            ),
+            if (message != null) ...[
+              const SizedBox(height: Spacing.xs),
+              Text(
+                message!,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyMedium
+                    ?.copyWith(color: context.mutedColor),
+              ),
+            ],
             if (action != null) ...[
               const SizedBox(height: Spacing.lg),
               FilledButton(onPressed: action!.$2, child: Text(action!.$1)),

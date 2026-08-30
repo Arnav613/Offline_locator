@@ -236,46 +236,73 @@ class GpsEvent extends Event {
 /// that. It is used for exactly one thing: detecting "these two phones are within
 /// touching distance", which gates the automatic rendezvous reset. That is a
 /// question RSSI can actually answer.
-class LinkEvent extends Event {
+/// A peer-scoped event: one that says something about a particular paired
+/// phone rather than about this one.
+///
+/// [peerId] is written to the log only when it is not [PeerId.solo], and read
+/// back as [PeerId.solo] when absent. That is the whole migration: every log
+/// recorded before groups existed decodes into a single-peer session and
+/// replays exactly as it did, while a group session names its members
+/// explicitly.
+///
+/// Deliberately **not** declared `on Event`. An on-clause would make this a
+/// subtype of the sealed [Event] hierarchy, and every exhaustive switch over
+/// events in the project would stop compiling with no way to satisfy it.
+mixin PeerScoped {
+  PeerId get peerId;
+}
+
+class LinkEvent extends Event with PeerScoped {
   static const tag = 'link';
+
+  @override
+  final PeerId peerId;
 
   final LinkState state;
 
   /// dBm, when connected.
   final int? rssi;
 
-  const LinkEvent(super.t, {required this.state, this.rssi});
+  const LinkEvent(super.t, {required this.state, this.rssi, this.peerId = PeerId.solo});
 
   @override
   String get kind => tag;
 
   @override
   Map<String, dynamic> toJson() =>
-      {'t': t, 'e': tag, 's': state.name, if (rssi != null) 'r': rssi};
+      {'t': t, 'e': tag, 's': state.name, if (rssi != null) 'r': rssi, ...?_peerJson(peerId)};
 
   static LinkEvent fromJson(Micros t, Map<String, dynamic> j) => LinkEvent(
         t,
         state: LinkState.values.byName(j['s'] as String),
         rssi: j['r'] as int?,
+        peerId: _peerFrom(j),
       );
 }
 
 /// A decoded state packet received from the paired phone.
-class PeerPacketEvent extends Event {
+class PeerPacketEvent extends Event with PeerScoped {
   static const tag = 'peer';
+
+  @override
+  final PeerId peerId;
 
   final PeerState state;
 
-  const PeerPacketEvent(super.t, {required this.state});
+  const PeerPacketEvent(super.t, {required this.state, this.peerId = PeerId.solo});
 
   @override
   String get kind => tag;
 
   @override
-  Map<String, dynamic> toJson() => {'t': t, 'e': tag, 'st': state.toJson()};
+  Map<String, dynamic> toJson() =>
+      {'t': t, 'e': tag, 'st': state.toJson(), ...?_peerJson(peerId)};
 
-  static PeerPacketEvent fromJson(Micros t, Map<String, dynamic> j) =>
-      PeerPacketEvent(t, state: PeerState.fromJson(j['st'] as Map<String, dynamic>));
+  static PeerPacketEvent fromJson(Micros t, Map<String, dynamic> j) => PeerPacketEvent(
+        t,
+        state: PeerState.fromJson(j['st'] as Map<String, dynamic>),
+        peerId: _peerFrom(j),
+      );
 }
 
 /// A GNSS fix the peer sent us over the link.
@@ -290,8 +317,11 @@ class PeerPacketEvent extends Event {
 /// [ageMicros], which is the only part of the peer's timing that transfers — the
 /// two phones stamp their events with their own monotonic uptimes and share no
 /// clock base at all.
-class PeerGpsEvent extends Event {
+class PeerGpsEvent extends Event with PeerScoped {
   static const tag = 'peergps';
+
+  @override
+  final PeerId peerId;
 
   final double latitude;
   final double longitude;
@@ -308,6 +338,7 @@ class PeerGpsEvent extends Event {
     required this.longitude,
     required this.accuracyM,
     this.ageMicros = 0,
+    this.peerId = PeerId.solo,
   });
 
   @override
@@ -321,6 +352,7 @@ class PeerGpsEvent extends Event {
         'lon': longitude,
         'acc': accuracyM,
         'age': ageMicros,
+        ...?_peerJson(peerId),
       };
 
   static PeerGpsEvent fromJson(Micros t, Map<String, dynamic> j) => PeerGpsEvent(
@@ -329,6 +361,7 @@ class PeerGpsEvent extends Event {
         longitude: (j['lon'] as num).toDouble(),
         accuracyM: (j['acc'] as num).toDouble(),
         ageMicros: (j['age'] as num?)?.toInt() ?? 0,
+        peerId: _peerFrom(j),
       );
 }
 
@@ -337,8 +370,11 @@ class PeerGpsEvent extends Event {
 /// The bearing matters more than the distance in the long run. It observes the
 /// heading offset between the two phones' local frames, and that correction keeps
 /// paying off after UWB drops back out of range.
-class UwbEvent extends Event {
+class UwbEvent extends Event with PeerScoped {
   static const tag = 'uwb';
+
+  @override
+  final PeerId peerId;
 
   /// Metres.
   final double distanceM;
@@ -350,7 +386,13 @@ class UwbEvent extends Event {
 
   final double? elevationRad;
 
-  const UwbEvent(super.t, {required this.distanceM, this.azimuthRad, this.elevationRad});
+  const UwbEvent(
+    super.t, {
+    required this.distanceM,
+    this.azimuthRad,
+    this.elevationRad,
+    this.peerId = PeerId.solo,
+  });
 
   @override
   String get kind => tag;
@@ -362,6 +404,7 @@ class UwbEvent extends Event {
         'd': distanceM,
         if (azimuthRad != null) 'az': azimuthRad,
         if (elevationRad != null) 'el': elevationRad,
+        ...?_peerJson(peerId),
       };
 
   static UwbEvent fromJson(Micros t, Map<String, dynamic> j) => UwbEvent(
@@ -369,24 +412,54 @@ class UwbEvent extends Event {
         distanceM: (j['d'] as num).toDouble(),
         azimuthRad: (j['az'] as num?)?.toDouble(),
         elevationRad: (j['el'] as num?)?.toDouble(),
+        peerId: _peerFrom(j),
       );
 }
 
 /// Something the user did. Recorded in the log so a replay reproduces the same
 /// corrections at the same moments as the live session.
-class UserActionEvent extends Event {
+/// Something the user did to, or about, one particular friend.
+///
+/// [peerId] is meaningful for the corrections that assert a geometry —
+/// rendezvous, align, walk-together — because each of those is a claim about
+/// *this pair*, not about the group: standing next to Bob says nothing about
+/// where Carol is. It is ignored for [UserAction.sessionStart], which is about
+/// the session as a whole.
+class UserActionEvent extends Event with PeerScoped {
   static const tag = 'user';
+
+  @override
+  final PeerId peerId;
 
   final UserAction action;
 
-  const UserActionEvent(super.t, {required this.action});
+  const UserActionEvent(super.t, {required this.action, this.peerId = PeerId.solo});
 
   @override
   String get kind => tag;
 
   @override
-  Map<String, dynamic> toJson() => {'t': t, 'e': tag, 'a': action.name};
+  Map<String, dynamic> toJson() =>
+      {'t': t, 'e': tag, 'a': action.name, ...?_peerJson(peerId)};
 
-  static UserActionEvent fromJson(Micros t, Map<String, dynamic> j) =>
-      UserActionEvent(t, action: UserAction.values.byName(j['a'] as String));
+  static UserActionEvent fromJson(Micros t, Map<String, dynamic> j) => UserActionEvent(
+        t,
+        action: UserAction.values.byName(j['a'] as String),
+        peerId: _peerFrom(j),
+      );
+}
+
+
+/// The identifier written into a peer-scoped event's JSON, or nothing at all
+/// when it is [PeerId.solo].
+///
+/// Omitting the common case keeps a single-peer log byte-identical to the ones
+/// recorded before groups existed, which is what lets the `real-log` tests keep
+/// asserting on trajectories rather than on a format.
+Map<String, dynamic>? _peerJson(PeerId id) =>
+    id.isSolo ? null : {'p': id.value};
+
+PeerId _peerFrom(Map<String, dynamic> j) {
+  final raw = j['p'] as String?;
+  return raw == null ? PeerId.solo : PeerId(raw);
 }
