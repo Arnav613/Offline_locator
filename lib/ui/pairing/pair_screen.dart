@@ -31,6 +31,18 @@ class PairScreen extends StatelessWidget {
   /// thing you might want to fix before pairing was behind the pairing.
   final VoidCallback? onOpenSettings;
 
+  /// Goes back to the hub.
+  ///
+  /// **The only way off this screen that does not involve pairing.** Onboarding
+  /// hands the user straight here, and until this existed the sole exit was the
+  /// system back gesture — which the stage machine handles but which nothing on
+  /// the screen advertises. That stranded a fresh install on pairing and hid
+  /// everything reachable from the hub, groups included.
+  ///
+  /// Null while the hub cannot be shown, which is nothing today; kept optional
+  /// so a test can pump this screen on its own.
+  final VoidCallback? onBack;
+
   /// What this phone's owner calls themselves, from [AppSettings.userName].
   ///
   /// Passed in rather than typed here. It used to be a text field on the
@@ -43,6 +55,7 @@ class PairScreen extends StatelessWidget {
     required this.onPaired,
     required this.userName,
     this.onOpenSettings,
+    this.onBack,
   });
 
   @override
@@ -51,6 +64,15 @@ class PairScreen extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Pair with your friend'),
+        leading: onBack == null
+            ? null
+            // Explicit, because a stage is not a route: there is nothing on the
+            // navigator to pop and `AppBar` would draw no leading at all.
+            : IconButton(
+                onPressed: onBack,
+                icon: const Icon(Icons.arrow_back),
+                tooltip: 'Back',
+              ),
         actions: [
           if (onOpenSettings != null)
             IconButton(

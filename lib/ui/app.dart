@@ -459,6 +459,7 @@ class _FlowState extends State<_Flow> {
           onPaired: _onPaired,
           userName: widget.settings.userName,
           onOpenSettings: () => _openSettings(from: _Stage.pairing),
+          onBack: () => setState(() => _stage = _Stage.home),
         ),
       _Stage.home => HomeScreen(
           peers: _peers,
