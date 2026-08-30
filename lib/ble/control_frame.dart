@@ -184,7 +184,27 @@ enum ControlFrameType {
   /// frame, not the original packet — a packet states its author's position in
   /// their own local frame, which means nothing to anybody who has not stood
   /// beside them.
-  relayedState(10);
+  relayedState(10),
+
+  /// "I am this member of the group." Eight bytes: a [MemberId].
+  ///
+  /// ## Why identity has to arrive after the connection, not before it
+  ///
+  /// Outside a group, the ephemeral ID in the advertisement identifies the
+  /// peer, because it is derived from a key exactly two phones hold. Inside a
+  /// group every member advertises under the *same* key — they must, since
+  /// people can join without ever having paired with each other — so every
+  /// advertisement authenticates and none of them says who it came from.
+  ///
+  /// So a link is opened first and identified second. Until this frame arrives
+  /// the link is a slot with somebody on the end of it, and nothing that
+  /// arrives on it may be attributed to anybody: a packet filed under the wrong
+  /// member is a friend drawn in the wrong place, with no error and nothing to
+  /// notice.
+  ///
+  /// Sent unprompted by both sides as soon as the link is ready, like
+  /// [pairHello], because neither end has a reason to be the one who asks.
+  groupHello(11);
 
   const ControlFrameType(this.wireValue);
   final int wireValue;

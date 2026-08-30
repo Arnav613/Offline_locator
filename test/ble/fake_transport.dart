@@ -103,10 +103,23 @@ class FakeBleTransport implements BleTransport {
   void discover(Micros t, {required Uint8List id, String device = 'peer-1', int rssi = -60}) =>
       emit(BlePeerDiscovered(t, deviceId: device, ephemeralId: id, rssi: rssi));
 
-  void phase(Micros t, BleLinkPhase phase, {int? mtu, BleRole? role}) =>
-      emit(BleConnectionChanged(t, phase: phase, mtu: mtu, role: role));
+  void phase(
+    Micros t,
+    BleLinkPhase phase, {
+    int? mtu,
+    BleRole? role,
+    String? device,
+  }) =>
+      emit(BleConnectionChanged(
+        t,
+        phase: phase,
+        mtu: mtu,
+        role: role,
+        deviceId: device,
+      ));
 
-  void receive(Micros t, Uint8List data) => emit(BlePacketReceived(t, data));
+  void receive(Micros t, Uint8List data, {String? device}) =>
+      emit(BlePacketReceived(t, data, deviceId: device));
 
   int countCalls(String prefix) =>
       calls.where((c) => c.startsWith(prefix)).length;

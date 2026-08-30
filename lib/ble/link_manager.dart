@@ -113,6 +113,23 @@ class LinkManager {
   /// machine around it.
   final bool Function(Uint8List ephemeralId) isOurPeer;
 
+  /// Whether this manager may adopt [deviceId] as its peer.
+  ///
+  /// Exists for the group case and is a no-op without one. In a pairwise
+  /// session there is one manager and one friend, and the ephemeral ID
+  /// identifies them both — [isOurPeer] is the whole test.
+  ///
+  /// In a group every member advertises under the **same** key, so every
+  /// advertisement passes [isOurPeer] and one manager cannot tell Bob's shout
+  /// from Carol's. Identity is only knowable after connecting, when the peer
+  /// says who they are. So a manager here is a *link slot* rather than a
+  /// person, and this is what stops two slots racing for the same device and
+  /// leaving a third member unreachable while both hold the same one.
+  ///
+  /// Null means "adopt anything", which is the pairwise behaviour and the
+  /// default.
+  final bool Function(String deviceId)? canAdopt;
+
   /// Our latest state, asked for at send time rather than pushed in, so a
   /// dropped or delayed packet always carries the freshest estimate rather than
   /// whatever was current when it was queued.
@@ -127,6 +144,7 @@ class LinkManager {
   LinkManager({
     required this.transport,
     required this.isOurPeer,
+    this.canAdopt,
     required this.selfState,
     required Uint8List ephemeralId,
     this.onControlMessage,
@@ -163,6 +181,12 @@ class LinkManager {
 
   BleLinkPhase get phase => _phase;
   BleRole? get role => _role;
+
+  /// The device on the other end, once one has been adopted.
+  ///
+  /// Exposed so a group can bind a link to the member who turns out to be on
+  /// it, which cannot be known before connecting. See [canAdopt].
+  String? get peerDeviceId => _peerDeviceId;
   int get packetsSent => _packetsSent;
   int get packetsReceived => _packetsReceived;
 
@@ -309,6 +333,11 @@ class LinkManager {
     if (_compare(e.ephemeralId, _ephemeralId) == 0) return;
 
     if (_phase == BleLinkPhase.ready || _phase == BleLinkPhase.connecting) return;
+
+    // Another slot may already be holding this device. Checked before the role
+    // election rather than after, because electing a role commits this manager
+    // to a peer it may not be allowed to have.
+    if (canAdopt != null && !canAdopt!(e.deviceId)) return;
 
     _peerDeviceId = e.deviceId;
 
