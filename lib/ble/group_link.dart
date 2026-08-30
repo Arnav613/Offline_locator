@@ -195,7 +195,7 @@ class GroupLink {
   Set<MemberId> get directPeers => {
         for (final slot in _slots)
           if (slot.manager.phase == BleLinkPhase.ready)
-            ?_identified[slot.manager.peerDeviceId ?? ''],
+            ?_identified[slot.scope.deviceId ?? ''],
       };
 
   /// How many links are open, identified or not.
@@ -215,20 +215,7 @@ class GroupLink {
 
   Future<BleAvailability> start(Micros now) async {
     _now = now;
-    _subscription = transport.events.listen((e) {
-      for (final slot in _slots) {
-        // The manager is the authority on which device it holds: it adopts one
-        // on discovery, whichever role it then elects. See
-        // [_ScopedTransport.deviceId].
-        slot.scope.deviceId ??= slot.manager.peerDeviceId;
-        if (slot.scope.wants(e)) slot.manager.onTransportEvent(e);
-        // Re-synced afterwards too: a discovery event is what makes the manager
-        // adopt a device in the first place, and the events that follow it must
-        // not be filtered out for belonging to a link this scope has not yet
-        // noticed it holds.
-        slot.scope.deviceId ??= slot.manager.peerDeviceId;
-      }
-    });
+    _subscription = transport.events.listen(_dispatch);
 
     // Every slot up front rather than one per member as the roster grows. A
     // slot with nothing to dial costs a scan it would be doing anyway, and
@@ -243,6 +230,59 @@ class GroupLink {
     }
     return transport.availability();
   }
+
+  /// Hands one event from the shared radio to the slot it belongs to.
+  ///
+  /// ## Why an unclaimed link gets adopted
+  ///
+  /// The obvious rule — a slot takes the events naming the device it dialled —
+  /// covers the central role and misses the other one entirely, and the reason
+  /// is a platform asymmetry worth stating plainly.
+  ///
+  /// On Android a device is its MAC address whichever way the link was made. On
+  /// iOS it is not: the same phone is a `CBPeripheral` with one identifier when
+  /// you scan it, and a `CBCentral` with a **different** identifier when it
+  /// subscribes to you. So a slot that elected peripheral adopted a device id
+  /// from the advertisement it saw, and the "ready" that follows names an id it
+  /// has never heard of. Filtering on the id alone would drop every event
+  /// belonging to the very link that slot owns, and a peripheral-role member
+  /// would silently never come up on iOS while working perfectly on Android.
+  ///
+  /// So a connection event naming a device no slot holds is given to the first
+  /// slot that holds none — which is exactly the slot waiting to be dialled.
+  /// That is deterministic rather than a guess, and it is why identity is
+  /// established afterwards by [ControlFrameType.groupHello] rather than by any
+  /// identifier the radio hands out.
+  void _dispatch(BleTransportEvent e) {
+    for (final slot in _slots) {
+      // The manager is the authority on the device it dialled.
+      slot.scope.deviceId ??= slot.manager.peerDeviceId;
+    }
+
+    final id = _deviceOf(e);
+    if (id != null && !_slots.any((s) => s.scope.deviceId == id)) {
+      final free = _slots.where((s) => s.scope.deviceId == null).firstOrNull;
+      free?.scope.deviceId = id;
+    }
+
+    for (final slot in _slots) {
+      if (slot.scope.wants(e)) slot.manager.onTransportEvent(e);
+      // Re-synced afterwards too: a discovery event is what makes a manager
+      // adopt a device in the first place, and the events that follow it must
+      // not be filtered out for belonging to a link the scope has not yet
+      // noticed it holds.
+      slot.scope.deviceId ??= slot.manager.peerDeviceId;
+    }
+  }
+
+  /// The link an event is about, or null when it is about the radio.
+  static String? _deviceOf(BleTransportEvent e) => switch (e) {
+        BleConnectionChanged(:final deviceId) ||
+        BlePacketReceived(:final deviceId) ||
+        BleRssiSample(:final deviceId) =>
+          deviceId,
+        _ => null,
+      };
 
   /// One slot per member we could hold a link to, capped.
   int _wantedSlots() {
@@ -317,7 +357,7 @@ class GroupLink {
       return;
     }
 
-    slot.lastDevice = slot.manager.peerDeviceId;
+    slot.lastDevice = slot.scope.deviceId;
     if (slot.announced) return;
     slot.announced = true;
     await _send(slot, ControlFrameType.groupHello, group().self.toBytes());
@@ -349,7 +389,7 @@ class GroupLink {
 
       for (final slot in _slots) {
         if (slot.manager.phase != BleLinkPhase.ready) continue;
-        final who = _identified[slot.manager.peerDeviceId];
+        final who = _identified[slot.scope.deviceId];
         // An unidentified link is not forwarded to. It costs a little
         // freshness for the second or two before the hello lands, and it
         // guarantees we never send a member their own position back.
@@ -390,7 +430,10 @@ class GroupLink {
   }
 
   void _onHello(_Slot slot, Uint8List payload) {
-    final device = slot.manager.peerDeviceId;
+    // The scope, not the manager: a slot that was dialled rather than dialling
+    // has no device of its own from discovery, and on iOS the id it would have
+    // had is a different one anyway. See [_dispatch].
+    final device = slot.scope.deviceId;
     if (device == null) return;
     if (payload.length != MemberId.byteLength) return;
 
@@ -404,7 +447,7 @@ class GroupLink {
   }
 
   void _onRelayed(_Slot slot, Uint8List payload) {
-    final via = _identified[slot.manager.peerDeviceId];
+    final via = _identified[slot.scope.deviceId];
     // A relayed position from a link we cannot name is unusable: the position
     // is expressed in the frame of whoever sent it, and we would not know whose
     // frame that is.

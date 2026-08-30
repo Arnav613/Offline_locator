@@ -40,17 +40,25 @@ class BleHandler: NSObject, FlutterStreamHandler {
   private var central: CBCentralManager?
   private var peripheralManager: CBPeripheralManager?
 
-  /// The peer we dialled, when acting as central.
-  private var peer: CBPeripheral?
-  private var peerCharacteristic: CBCharacteristic?
+  /// Peers we dialled, by device id.
+  ///
+  /// A phone in a group holds several links at once, so what used to be one
+  /// peer and one characteristic is a map of each. Retained here for the same
+  /// reason `discovered` retains: CoreBluetooth drops a peripheral it has no
+  /// strong reference to, and the link would then quietly die.
+  private var peers: [String: CBPeripheral] = [:]
+  private var peerCharacteristics: [String: CBCharacteristic] = [:]
 
-  /// The central subscribed to us, when acting as peripheral.
-  private var subscribedCentral: CBCentral?
+  /// Centrals subscribed to us, by device id.
+  private var subscribedCentrals: [String: CBCentral] = [:]
   private var localCharacteristic: CBMutableCharacteristic?
 
   private var pendingAdvertiseId: Data?
   private var wantsScanning = false
   private var discovered: [String: CBPeripheral] = [:]
+
+  /// Device ids with a connection attempt in flight.
+  private var connecting: Set<String> = []
 
   // --- Flutter plumbing -----------------------------------------------------
 
@@ -80,21 +88,23 @@ class BleHandler: NSObject, FlutterStreamHandler {
       startScanning()
       result(nil)
     case "stopScanning":
-      central?.stopScan()
       wantsScanning = false
+      central?.stopScan()
       result(nil)
     case "connect":
       connect(args?["device"] as? String)
       result(nil)
+    // A missing `device` means "the only link there is", which is how the
+    // pairwise path has always called these.
     case "disconnect":
-      disconnect()
+      disconnect(args?["device"] as? String)
       result(nil)
     case "send":
       let packet = (args?["packet"] as? FlutterStandardTypedData)?.data ?? Data()
-      send(packet)
+      send(packet, to: args?["device"] as? String)
       result(nil)
     case "requestRssi":
-      peer?.readRSSI()
+      requestRssi(args?["device"] as? String)
       result(nil)
     case "dispose":
       stop()
@@ -117,8 +127,22 @@ class BleHandler: NSObject, FlutterStreamHandler {
     }
   }
 
-  private func emitPhase(_ phase: String, mtu: Int? = nil, role: String? = nil) {
-    emit(["t": now(), "e": "phase", "phase": phase, "mtu": mtu, "role": role])
+  /// [device] names the link this is about.
+  ///
+  /// Null only for phases that belong to the radio rather than to a link —
+  /// scanning, advertising. A connection event without one would be applied to
+  /// whichever peer happened to be first in the map, which is one friend's
+  /// packets filed under another friend's name.
+  private func emitPhase(
+    _ phase: String,
+    mtu: Int? = nil,
+    role: String? = nil,
+    device: String? = nil
+  ) {
+    emit([
+      "t": now(), "e": "phase", "phase": phase,
+      "mtu": mtu, "role": role, "device": device,
+    ])
   }
 
   private func emitError(_ code: String, _ message: String, fatal: Bool = false) {
@@ -260,18 +284,19 @@ class BleHandler: NSObject, FlutterStreamHandler {
     }
 
     for peripheral in restored where peripheral.state == .connected {
+      let id = peripheral.identifier.uuidString
       peripheral.delegate = self
-      peer = peripheral
+      peers[id] = peripheral
       // Also into `discovered`, keyed the same way the scan path keys it, so a
       // later disconnect and redial finds it where it expects to.
-      discovered[peripheral.identifier.uuidString] = peripheral
+      discovered[id] = peripheral
       // The characteristic handle did not survive termination, and writing to a
       // stale one fails silently rather than throwing — so rediscover rather
-      // than assume. `peerCharacteristic` stays nil until it comes back, which
-      // is what `send` already checks.
-      peerCharacteristic = nil
+      // than assume. The entry stays absent until it comes back, which is what
+      // `send` already checks.
+      peerCharacteristics.removeValue(forKey: id)
       peripheral.discoverServices([BleHandler.serviceUuid])
-      emitPhase("connected", role: "central")
+      emitPhase("connected", role: "central", device: id)
     }
   }
 
@@ -352,45 +377,107 @@ class BleHandler: NSObject, FlutterStreamHandler {
   private func connect(_ deviceId: String?) {
     guard let deviceId = deviceId, let target = discovered[deviceId], let manager = central
     else { return }
+    // Already held, or already being dialled. Connecting twice to one device
+    // leaves two half-open links for one peer.
+    if peers[deviceId] != nil || connecting.contains(deviceId) { return }
+
     // Scanning while connecting slows the connection measurably, and we already
-    // know where the peer is.
+    // know where this peer is. Paused rather than stopped: `wantsScanning`
+    // survives, so the slots still looking get their scan back the moment this
+    // resolves. Without that, one slot dialling would end discovery for every
+    // slot still searching, and they would wait forever.
     manager.stopScan()
-    peer = target
+    connecting.insert(deviceId)
+    peers[deviceId] = target
     target.delegate = self
-    emitPhase("connecting")
+    emitPhase("connecting", device: deviceId)
     manager.connect(target, options: nil)
   }
 
-  private func disconnect() {
-    if let peer = peer {
+  /// Puts the scan back once nothing is mid-connection.
+  private func resumeScanning() {
+    guard wantsScanning, connecting.isEmpty else { return }
+    guard let manager = central, manager.state == .poweredOn else { return }
+    manager.scanForPeripherals(
+      withServices: [BleHandler.serviceUuid],
+      options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+    )
+  }
+
+  /// Drops one link, or every link when [deviceId] is nil.
+  ///
+  /// Nil still means "all", which is what `dispose` and the pairwise path want.
+  /// A group's slot always names its own device, because a slot giving up on
+  /// its peer must not take everybody else's link down with it.
+  private func disconnect(_ deviceId: String?) {
+    guard let deviceId = deviceId else {
+      for peer in peers.values {
+        central?.cancelPeripheralConnection(peer)
+      }
+      peers.removeAll()
+      peerCharacteristics.removeAll()
+      subscribedCentrals.removeAll()
+      connecting.removeAll()
+      return
+    }
+
+    if let peer = peers.removeValue(forKey: deviceId) {
       central?.cancelPeripheralConnection(peer)
     }
-    peer = nil
-    peerCharacteristic = nil
+    peerCharacteristics.removeValue(forKey: deviceId)
+    subscribedCentrals.removeValue(forKey: deviceId)
+    connecting.remove(deviceId)
+  }
+
+  /// The one link this phone holds, or nil when it holds none or several.
+  ///
+  /// Backs the un-named form of `send` and `requestRssi`. Nil on "several" on
+  /// purpose: a pairwise caller that finds itself in a group has lost track of
+  /// which friend it meant, and guessing would put one friend's packet on
+  /// another friend's link.
+  private func soleDevice() -> String? {
+    let ids = Set(peers.keys).union(subscribedCentrals.keys)
+    return ids.count == 1 ? ids.first : nil
   }
 
   // --- Sending --------------------------------------------------------------
 
-  /// Sends down whichever half of the link we hold. A device is central *or*
-  /// peripheral for a given pair, never both, so exactly one branch is live.
-  private func send(_ packet: Data) {
-    if let peer = peer, let characteristic = peerCharacteristic {
+  /// Sends down whichever half of one link we hold.
+  ///
+  /// A device is central *or* peripheral for a given pair, never both, so for
+  /// any one id exactly one branch is live. Across a group this phone can be
+  /// central to one friend and peripheral to another at the same time, which is
+  /// why both are checked per id rather than once for the phone.
+  private func send(_ packet: Data, to deviceId: String?) {
+    guard let target = deviceId ?? soleDevice() else { return }
+
+    if let peer = peers[target], let characteristic = peerCharacteristics[target] {
       peer.writeValue(packet, for: characteristic, type: .withoutResponse)
       return
     }
-    if let characteristic = localCharacteristic, let subscriber = subscribedCentral {
-      peripheralManager?.updateValue(packet, for: characteristic, onSubscribedCentrals: [subscriber])
+    if let characteristic = localCharacteristic, let subscriber = subscribedCentrals[target] {
+      peripheralManager?.updateValue(
+        packet, for: characteristic, onSubscribedCentrals: [subscriber]
+      )
     }
   }
 
+  /// Only the central can read RSSI, which is why the peripheral half of a pair
+  /// is handed the reading over a control frame instead. Nothing to do here for
+  /// a link we did not dial.
+  private func requestRssi(_ deviceId: String?) {
+    guard let target = deviceId ?? soleDevice() else { return }
+    peers[target]?.readRSSI()
+  }
+
   func stop() {
+    wantsScanning = false
     central?.stopScan()
     peripheralManager?.stopAdvertising()
-    disconnect()
+    // Nil means every link, which is what tearing the session down wants.
+    disconnect(nil)
     peripheralManager?.removeAllServices()
     localCharacteristic = nil
-    subscribedCentral = nil
-    wantsScanning = false
   }
 }
 
@@ -438,8 +525,12 @@ extension BleHandler: CBCentralManagerDelegate {
     didFailToConnect peripheral: CBPeripheral,
     error: Error?
   ) {
+    let id = peripheral.identifier.uuidString
+    peers.removeValue(forKey: id)
+    connecting.remove(id)
     emitError("connect-failed", error?.localizedDescription ?? "connect failed")
-    emitPhase("disconnected")
+    emitPhase("disconnected", device: id)
+    resumeScanning()
   }
 
   func centralManager(
@@ -447,9 +538,14 @@ extension BleHandler: CBCentralManagerDelegate {
     didDisconnectPeripheral peripheral: CBPeripheral,
     error: Error?
   ) {
-    peerCharacteristic = nil
-    if peer?.identifier == peripheral.identifier { peer = nil }
-    emitPhase("disconnected")
+    let id = peripheral.identifier.uuidString
+    peerCharacteristics.removeValue(forKey: id)
+    peers.removeValue(forKey: id)
+    connecting.remove(id)
+    emitPhase("disconnected", device: id)
+    // The slots still looking get their scan back, whether this link came up
+    // and dropped or never came up at all.
+    resumeScanning()
   }
 
   /// Parses the hex local name back into the ephemeral ID bytes. Anything that
@@ -520,14 +616,19 @@ extension BleHandler: CBPeripheralDelegate {
       emitError("no-characteristic", "Link service has no packet characteristic")
       return
     }
-    peerCharacteristic = characteristic
+    let id = peripheral.identifier.uuidString
+    peerCharacteristics[id] = characteristic
     // Without this the link connects perfectly and never delivers a packet.
     peripheral.setNotifyValue(true, for: characteristic)
+    connecting.remove(id)
     emitPhase(
       "ready",
       mtu: peripheral.maximumWriteValueLength(for: .withoutResponse),
-      role: "central"
+      role: "central",
+      device: id
     )
+    // This link is up; anybody still looking may resume.
+    resumeScanning()
   }
 
   func peripheral(
@@ -537,12 +638,19 @@ extension BleHandler: CBPeripheralDelegate {
   ) {
     guard characteristic.uuid == BleHandler.packetUuid, let value = characteristic.value
     else { return }
-    emit(["t": now(), "e": "packet", "data": FlutterStandardTypedData(bytes: value)])
+    emit([
+      "t": now(), "e": "packet",
+      "data": FlutterStandardTypedData(bytes: value),
+      "device": peripheral.identifier.uuidString,
+    ])
   }
 
   func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
     guard error == nil else { return }
-    emit(["t": now(), "e": "rssi", "rssi": RSSI.intValue])
+    emit([
+      "t": now(), "e": "rssi", "rssi": RSSI.intValue,
+      "device": peripheral.identifier.uuidString,
+    ])
   }
 }
 
@@ -569,8 +677,13 @@ extension BleHandler: CBPeripheralManagerDelegate {
     central: CBCentral,
     didSubscribeTo characteristic: CBCharacteristic
   ) {
-    subscribedCentral = central
-    emitPhase("ready", mtu: central.maximumUpdateValueLength, role: "peripheral")
+    subscribedCentrals[central.identifier.uuidString] = central
+    emitPhase(
+      "ready",
+      mtu: central.maximumUpdateValueLength,
+      role: "peripheral",
+      device: central.identifier.uuidString
+    )
   }
 
   func peripheralManager(
@@ -578,8 +691,10 @@ extension BleHandler: CBPeripheralManagerDelegate {
     central: CBCentral,
     didUnsubscribeFrom characteristic: CBCharacteristic
   ) {
-    if subscribedCentral?.identifier == central.identifier { subscribedCentral = nil }
-    emitPhase("disconnected")
+    let id = central.identifier.uuidString
+    if subscribedCentrals.removeValue(forKey: id) != nil {
+      emitPhase("disconnected", device: id)
+    }
   }
 
   func peripheralManager(
@@ -588,7 +703,11 @@ extension BleHandler: CBPeripheralManagerDelegate {
   ) {
     for request in requests where request.characteristic.uuid == BleHandler.packetUuid {
       if let value = request.value {
-        emit(["t": now(), "e": "packet", "data": FlutterStandardTypedData(bytes: value)])
+        emit([
+          "t": now(), "e": "packet",
+          "data": FlutterStandardTypedData(bytes: value),
+          "device": request.central.identifier.uuidString,
+        ])
       }
     }
     // Required even for write-without-response, or CoreBluetooth stalls the

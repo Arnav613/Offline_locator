@@ -95,26 +95,40 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
     private var gattServer: BluetoothGattServer? = null
     private var serverCharacteristic: BluetoothGattCharacteristic? = null
 
-    /** The central we are connected to, when acting as peripheral. */
-    private var connectedCentral: BluetoothDevice? = null
+    /**
+     * One open link, as central.
+     *
+     * A phone in a group holds several at once, so everything that used to be a
+     * single field — the gatt, its characteristic, its MTU — belongs to one of
+     * these instead. The MTU in particular: it is negotiated per connection, and
+     * one shared field meant the second link's negotiation silently overwrote
+     * what the first had recorded.
+     */
+    private class Link(val gatt: BluetoothGatt) {
+        var characteristic: BluetoothGattCharacteristic? = null
+        var mtu: Int = DEFAULT_MTU
+    }
 
-    /** The link we opened, when acting as central. */
-    private var gatt: BluetoothGatt? = null
-    private var clientCharacteristic: BluetoothGattCharacteristic? = null
+    /** Links we opened, by device address. */
+    private val links = mutableMapOf<String, Link>()
+
+    /** Centrals that have subscribed to us, by device address. */
+    private val centrals = mutableMapOf<String, BluetoothDevice>()
 
     private var scanning = false
-    private var advertising = false
 
     /**
-     * The MTU actually in force, as opposed to the one asked for.
+     * Whether Dart has asked for a scan, as opposed to whether one is running.
      *
-     * "ready" used to report a hardcoded 185 whatever the peer granted, so a
-     * link that negotiated down to the 23-byte default logged and displayed 185.
-     * Nothing sizes packets from this — they fit the default by design — but a
-     * recorded value that is not the real one is worse than none when reading
-     * back an `.olog` to explain a bad session.
+     * The two come apart because [connect] pauses scanning — it measurably
+     * slows the connection on several stacks — and with more than one link that
+     * pause would otherwise be permanent for everybody else: one slot dialling
+     * would end discovery for every slot still looking, and they would wait
+     * forever for a sighting that could no longer arrive.
      */
-    private var negotiatedMtu = DEFAULT_MTU
+    private var scanWanted = false
+
+    private var advertising = false
 
     // --- Flutter plumbing -----------------------------------------------------
 
@@ -141,12 +155,24 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
                     connect(call.argument<String>("device"))
                     result.success(null)
                 }
-                "disconnect" -> { disconnect(); result.success(null) }
-                "send" -> {
-                    send(call.argument<ByteArray>("packet") ?: ByteArray(0))
+                // The `device` argument is absent on a pairwise session, and
+                // absent means "the only link there is" — which is what keeps a
+                // two-phone session behaving exactly as it always did.
+                "disconnect" -> {
+                    disconnect(call.argument<String>("device"))
                     result.success(null)
                 }
-                "requestRssi" -> { requestRssi(); result.success(null) }
+                "send" -> {
+                    send(
+                        call.argument<ByteArray>("packet") ?: ByteArray(0),
+                        call.argument<String>("device"),
+                    )
+                    result.success(null)
+                }
+                "requestRssi" -> {
+                    requestRssi(call.argument<String>("device"))
+                    result.success(null)
+                }
                 "dispose" -> { stop(); result.success(null) }
                 else -> result.notImplemented()
             }
@@ -163,8 +189,25 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
         main.post { sink?.success(event) }
     }
 
-    private fun emitPhase(phase: String, mtu: Int? = null, role: String? = null) =
-        emit(mapOf("t" to now(), "e" to "phase", "phase" to phase, "mtu" to mtu, "role" to role))
+    /**
+     * [device] names the link this is about.
+     *
+     * Null only for phases that belong to the radio rather than to a link —
+     * scanning, advertising. A connection event without one would be applied to
+     * whichever peer happened to be first in the map, which is a friend's
+     * packets filed under somebody else's name.
+     */
+    private fun emitPhase(
+        phase: String,
+        mtu: Int? = null,
+        role: String? = null,
+        device: String? = null,
+    ) = emit(
+        mapOf(
+            "t" to now(), "e" to "phase", "phase" to phase,
+            "mtu" to mtu, "role" to role, "device" to device,
+        )
+    )
 
     private fun emitError(code: String, message: String, fatal: Boolean = false) =
         emit(mapOf("t" to now(), "e" to "error", "code" to code,
@@ -331,11 +374,11 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
          * is the equivalent moment.
          */
         override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
+            val address = device?.address
             if (newState == BluetoothProfile.STATE_DISCONNECTED &&
-                device?.address == connectedCentral?.address
+                address != null && centrals.remove(address) != null
             ) {
-                connectedCentral = null
-                emitPhase("disconnected")
+                emitPhase("disconnected", device = address)
             }
         }
 
@@ -349,7 +392,10 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
             value: ByteArray?,
         ) {
             if (characteristic?.uuid == PACKET_UUID && value != null) {
-                emit(mapOf("t" to now(), "e" to "packet", "data" to value))
+                emit(mapOf(
+                    "t" to now(), "e" to "packet", "data" to value,
+                    "device" to device?.address,
+                ))
             }
             if (responseNeeded) {
                 try {
@@ -377,11 +423,10 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
                 val enabling = value != null &&
                     value.contentEquals(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
                 if (enabling) {
-                    connectedCentral = device
-                    emitPhase("ready", role = "peripheral")
-                } else if (device.address == connectedCentral?.address) {
-                    connectedCentral = null
-                    emitPhase("disconnected")
+                    centrals[device.address] = device
+                    emitPhase("ready", role = "peripheral", device = device.address)
+                } else if (centrals.remove(device.address) != null) {
+                    emitPhase("disconnected", device = device.address)
                 }
             }
             if (responseNeeded) {
@@ -395,6 +440,11 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
     // --- Central role ---------------------------------------------------------
 
     private fun startScanning() {
+        scanWanted = true
+        startScanningInternal()
+    }
+
+    private fun startScanningInternal() {
         if (scanning) return
         val scanner = adapter?.bluetoothLeScanner ?: return
 
@@ -467,27 +517,63 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
     }
 
     private fun stopScanning() {
+        scanWanted = false
+        pauseScanning()
+    }
+
+    /** Stops the radio scanning without forgetting that Dart wants one. */
+    private fun pauseScanning() {
         if (!scanning) return
         try { adapter?.bluetoothLeScanner?.stopScan(scanCallback) } catch (_: SecurityException) {}
         scanning = false
     }
 
+    /**
+     * Puts the scan back after a connection attempt resolves.
+     *
+     * Only while nothing else is mid-connection: several slots dialling at once
+     * would otherwise have the first to finish restart the scan under the ones
+     * still connecting, which is the slowdown [connect] pauses it to avoid.
+     */
+    private fun resumeScanning() {
+        if (!scanWanted || scanning || connecting.isNotEmpty()) return
+        startScanningInternal()
+    }
+
+    /** Addresses with a connection attempt in flight. */
+    private val connecting = mutableSetOf<String>()
+
     private fun connect(address: String?) {
         if (address == null) return
+        // Already held, or already being dialled. Connecting twice to one
+        // device leaves two gatt objects for one link, and closing either takes
+        // the other down with it.
+        if (links.containsKey(address) || connecting.contains(address)) return
+
         val device = adapter?.getRemoteDevice(address) ?: return
         // Scanning while connecting measurably slows the connection on several
-        // Android stacks, and we already know where the peer is.
-        stopScanning()
-        gatt?.close()
-        // Every link renegotiates from the default; carrying the previous
-        // link's value over would misreport the first moments of this one.
-        negotiatedMtu = DEFAULT_MTU
-        emitPhase("connecting")
-        gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        // Android stacks, and we already know where this peer is. Paused rather
+        // than stopped, so the slots still looking get their scan back the
+        // moment this resolves — see [resumeScanning].
+        pauseScanning()
+        connecting.add(address)
+        emitPhase("connecting", device = address)
+        device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
+        /**
+         * Which link a callback is about.
+         *
+         * Off the gatt's own device rather than off any field here: one callback
+         * object serves every link, and the framework hands it the gatt it
+         * concerns. Reading a field instead would attribute whichever link
+         * happened to be last to whichever callback happened to fire.
+         */
+        private fun addressOf(g: BluetoothGatt?): String? = g?.device?.address
+
         override fun onConnectionStateChange(g: BluetoothGatt?, status: Int, newState: Int) {
+            val address = addressOf(g)
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     // Ask for the bigger MTU before discovering services. The
@@ -502,21 +588,32 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
                     // forever, on any stack that reliably refuses. Discovery is
                     // therefore started directly whenever the request does not
                     // take.
+                    // Registered here rather than in [connect], because this is
+                    // the first moment there is a live gatt to hold. The
+                    // connectGatt return value is the same object, but recording
+                    // it there would leave a phantom entry for a link that never
+                    // came up.
+                    if (g != null && address != null) links[address] = Link(g)
+
                     val requested = try {
                         g?.requestMtu(GATT_MTU) ?: false
                     } catch (_: SecurityException) {
                         false
                     }
                     if (!requested) {
-                        negotiatedMtu = DEFAULT_MTU
                         try { g?.discoverServices() } catch (_: SecurityException) {}
                     }
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
-                    clientCharacteristic = null
                     g?.close()
-                    if (gatt === g) gatt = null
-                    emitPhase("disconnected")
+                    if (address != null) {
+                        links.remove(address)
+                        connecting.remove(address)
+                    }
+                    emitPhase("disconnected", device = address)
+                    // The slots still looking get their scan back, whether this
+                    // link came up and dropped or never came up at all.
+                    resumeScanning()
                 }
             }
         }
@@ -524,8 +621,10 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
         override fun onMtuChanged(g: BluetoothGatt?, mtu: Int, status: Int) {
             // The negotiated value, not the requested one: the peer is free to
             // grant less, and a refused request still lands here with the old
-            // MTU and a failure status.
-            negotiatedMtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else DEFAULT_MTU
+            // MTU and a failure status. Recorded against this link and no
+            // other — each connection negotiates its own.
+            val link = addressOf(g)?.let { links[it] }
+            link?.mtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else DEFAULT_MTU
             try { g?.discoverServices() } catch (_: SecurityException) {}
         }
 
@@ -545,7 +644,8 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
                 try { g?.disconnect() } catch (_: SecurityException) {}
                 return
             }
-            clientCharacteristic = characteristic
+            val address = addressOf(g)
+            links[address]?.characteristic = characteristic
             try {
                 g.setCharacteristicNotification(characteristic, true)
                 // Enabling notification locally is not enough — the CCCD write
@@ -557,7 +657,15 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
                         BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
                 }
             } catch (_: SecurityException) {}
-            emitPhase("ready", mtu = negotiatedMtu, role = "central")
+            connecting.remove(address)
+            emitPhase(
+                "ready",
+                mtu = links[address]?.mtu ?: DEFAULT_MTU,
+                role = "central",
+                device = address,
+            )
+            // This link is up; anybody still looking may resume.
+            resumeScanning()
         }
 
         // API 33+ delivers the value explicitly. Non-null parameters here are
@@ -569,7 +677,10 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
             value: ByteArray,
         ) {
             if (characteristic.uuid == PACKET_UUID) {
-                emit(mapOf("t" to now(), "e" to "packet", "data" to value))
+                emit(mapOf(
+                    "t" to now(), "e" to "packet", "data" to value,
+                    "device" to addressOf(g),
+                ))
             }
         }
 
@@ -585,50 +696,101 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
         ) {
             if (characteristic?.uuid == PACKET_UUID) {
                 val value = characteristic.value ?: return
-                emit(mapOf("t" to now(), "e" to "packet", "data" to value))
+                emit(mapOf(
+                    "t" to now(), "e" to "packet", "data" to value,
+                    "device" to addressOf(g),
+                ))
             }
         }
 
         override fun onReadRemoteRssi(g: BluetoothGatt?, rssi: Int, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                emit(mapOf("t" to now(), "e" to "rssi", "rssi" to rssi))
+                emit(mapOf(
+                    "t" to now(), "e" to "rssi", "rssi" to rssi,
+                    "device" to addressOf(g),
+                ))
             }
         }
     }
 
-    private fun disconnect() {
-        try { gatt?.disconnect() } catch (_: SecurityException) {}
-        gatt?.close()
-        gatt = null
-        clientCharacteristic = null
-        connectedCentral = null
+    /**
+     * Drops one link, or every link when [address] is null.
+     *
+     * Null still means "all", which is what `dispose` and the pairwise path
+     * want. A group's slot always names its own device, because a slot giving
+     * up on its peer must not take everybody else's link down with it.
+     */
+    private fun disconnect(address: String?) {
+        if (address == null) {
+            for (link in links.values.toList()) {
+                try { link.gatt.disconnect() } catch (_: SecurityException) {}
+                link.gatt.close()
+            }
+            links.clear()
+            connecting.clear()
+            centrals.clear()
+            return
+        }
+
+        links.remove(address)?.let { link ->
+            try { link.gatt.disconnect() } catch (_: SecurityException) {}
+            link.gatt.close()
+        }
+        connecting.remove(address)
+        centrals.remove(address)
     }
 
     // --- Sending --------------------------------------------------------------
 
     /**
-     * Sends one packet down whichever half of the link we actually hold.
+     * Sends one packet down whichever half of one link we actually hold.
      *
-     * A device is central *or* peripheral for a given pair, never both, so
-     * exactly one of these branches is live.
+     * A device is central *or* peripheral for a given pair, never both, so for
+     * any one address exactly one of these branches is live. Across a group it
+     * can be central to one friend and peripheral to another at the same time,
+     * which is why both are checked per address rather than once for the phone.
+     *
+     * A null [address] means "the only link there is" and is how the pairwise
+     * path has always called this. It resolves to the single link when there is
+     * exactly one and does nothing when there are several — silently picking one
+     * of four friends to send to would be worse than not sending.
      */
-    private fun send(packet: ByteArray) {
-        val characteristic = clientCharacteristic
-        val g = gatt
-        if (characteristic != null && g != null) {
-            writeCharacteristicCompat(g, characteristic, packet)
+    private fun send(packet: ByteArray, address: String?) {
+        val target = address ?: soleAddress() ?: return
+
+        val link = links[target]
+        val characteristic = link?.characteristic
+        if (link != null && characteristic != null) {
+            writeCharacteristicCompat(link.gatt, characteristic, packet)
             return
         }
 
-        val central = connectedCentral
+        val central = centrals[target]
         val serverCharacteristic = this.serverCharacteristic
         if (central != null && serverCharacteristic != null) {
             notifyCompat(central, serverCharacteristic, packet)
         }
     }
 
-    private fun requestRssi() {
-        try { gatt?.readRemoteRssi() } catch (_: SecurityException) {}
+    private fun requestRssi(address: String?) {
+        val target = address ?: soleAddress() ?: return
+        // Only the central can read RSSI, which is why the peripheral half of a
+        // pair is handed the reading over a control frame instead. Nothing to
+        // do here for a link we did not dial.
+        try { links[target]?.gatt?.readRemoteRssi() } catch (_: SecurityException) {}
+    }
+
+    /**
+     * The one link this phone holds, or null when it holds none or several.
+     *
+     * Backs the un-named form of [send] and [requestRssi]. Null on "several" on
+     * purpose: a pairwise caller that finds itself in a group has lost track of
+     * which friend it meant, and guessing would put one friend's packet on
+     * another friend's link.
+     */
+    private fun soleAddress(): String? {
+        val addresses = links.keys + centrals.keys
+        return if (addresses.size == 1) addresses.first() else null
     }
 
     // --- API-level shims ------------------------------------------------------
@@ -707,7 +869,8 @@ class BleHandler(private val context: Context) : EventChannel.StreamHandler {
     fun stop() {
         stopScanning()
         stopAdvertising()
-        disconnect()
+        // Null means every link, which is what tearing the session down wants.
+        disconnect(null)
         try { gattServer?.close() } catch (_: SecurityException) {}
         gattServer = null
         serverCharacteristic = null

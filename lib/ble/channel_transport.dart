@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'ble_transport.dart';
@@ -94,6 +95,16 @@ class ChannelBleTransport implements BleTransport {
   /// Returns null for anything unrecognised rather than throwing: a newer
   /// native layer emitting an event this build has never heard of should be
   /// ignored, not allowed to tear down the whole stream mid-session.
+  ///
+  /// Visible for testing because it *is* the contract with `BleHandler.kt` and
+  /// `BleHandler.swift` — the key names here and the key names there are the
+  /// same strings, and nothing else checks that they agree. A field dropped
+  /// here compiles, runs, and silently discards whatever native worked to send:
+  /// which is exactly how `device` came to be emitted by both platforms and
+  /// read by neither.
+  @visibleForTesting
+  static BleTransportEvent? decodeEvent(Object? raw) => _decode(raw);
+
   static BleTransportEvent? _decode(Object? raw) {
     if (raw is! Map) return null;
     final map = raw.cast<Object?, Object?>();
@@ -112,6 +123,10 @@ class ChannelBleTransport implements BleTransport {
           ephemeralId: _bytes(map['id']),
           rssi: (map['rssi'] as num?)?.toInt() ?? 0,
         ),
+      // `device` is null on a phase that belongs to the radio rather than to a
+      // link — scanning, advertising — and on a native side that predates
+      // several links at once. Null means "the only link there is", which is
+      // what the pairwise path has always assumed.
       'phase' => BleConnectionChanged(
           t,
           phase: _phase(map['phase'] as String?),
@@ -121,9 +136,18 @@ class ChannelBleTransport implements BleTransport {
             'peripheral' => BleRole.peripheral,
             _ => null,
           },
+          deviceId: map['device'] as String?,
         ),
-      'packet' => BlePacketReceived(t, _bytes(map['data'])),
-      'rssi' => BleRssiSample(t, (map['rssi'] as num?)?.toInt() ?? 0),
+      'packet' => BlePacketReceived(
+          t,
+          _bytes(map['data']),
+          deviceId: map['device'] as String?,
+        ),
+      'rssi' => BleRssiSample(
+          t,
+          (map['rssi'] as num?)?.toInt() ?? 0,
+          deviceId: map['device'] as String?,
+        ),
       'error' => BleTransportError(
           t,
           code: map['code'] as String? ?? 'unknown',

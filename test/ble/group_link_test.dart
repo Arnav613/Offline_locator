@@ -311,4 +311,44 @@ void main() {
       expect(link.drainEvents().whereType<RelayedPeerEvent>(), isEmpty);
     });
   });
+
+  group('a link we did not dial', () {
+    /// The iOS asymmetry, and the reason identity is established by groupHello
+    /// rather than by any identifier the radio hands out. The same phone is a
+    /// CBPeripheral with one id when you scan it and a CBCentral with a
+    /// different id when it subscribes to you — so a peripheral-role slot sees
+    /// a "ready" naming a device it has never heard of, and dropping that
+    /// would leave the link silently dead on iOS while fine on Android.
+    test('a ready naming an unknown device is adopted by a free slot',
+        () async {
+      await link.start(0);
+
+      // No discovery at all: this phone was dialled rather than dialling, and
+      // the id on the event is one nothing here has seen.
+      transport.phase(second, BleLinkPhase.ready, mtu: 185, device: 'inbound');
+      await Future<void>.delayed(Duration.zero);
+      await link.tick(second);
+
+      expect(link.openLinks, 1);
+    });
+
+    test('an adopted link can still be identified and used', () async {
+      await link.start(0);
+      transport.phase(second, BleLinkPhase.ready, mtu: 185, device: 'inbound');
+      await Future<void>.delayed(Duration.zero);
+      await link.tick(second);
+
+      for (final fragment in ControlFrameCodec.encode(
+        ControlFrameType.groupHello,
+        _bob.toBytes(),
+        messageId: 1,
+      )) {
+        transport.receive(second, fragment, device: 'inbound');
+      }
+      await Future<void>.delayed(Duration.zero);
+      await link.tick(second);
+
+      expect(link.directPeers, {_bob});
+    });
+  });
 }
