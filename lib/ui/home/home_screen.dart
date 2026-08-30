@@ -55,6 +55,15 @@ class HomeScreen extends StatefulWidget {
 
   final VoidCallback onOpenSettings;
 
+  /// Opens the groups screen. Optional so the hub still builds in a test that
+  /// does not care about groups.
+  final VoidCallback? onOpenGroups;
+
+  /// How many groups this phone belongs to, for the entry point's subtitle.
+  /// Zero is not hidden: a group is the thing somebody who has not made one
+  /// most needs to be told exists.
+  final int groupCount;
+
   const HomeScreen({
     super.key,
     required this.peers,
@@ -63,6 +72,8 @@ class HomeScreen extends StatefulWidget {
     required this.onSelect,
     required this.onStart,
     required this.onAddFriend,
+    this.onOpenGroups,
+    this.groupCount = 0,
     required this.onOpenSettings,
   });
 
@@ -220,6 +231,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   minimumSize: const Size.fromHeight(52),
                 ),
               ),
+              if (widget.onOpenGroups != null) ...[
+                const SizedBox(height: Spacing.sm),
+                OutlinedButton.icon(
+                  onPressed: widget.onOpenGroups,
+                  icon: const Icon(Icons.group_outlined, size: 20),
+                  label: Text(
+                    // Named for what it does when there are none, because that
+                    // is the state where the entry point has to teach as well
+                    // as navigate.
+                    widget.groupCount == 0
+                        ? 'Make a group'
+                        : 'Groups (${widget.groupCount})',
+                  ),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size.fromHeight(52),
+                  ),
+                ),
+              ],
             ],
           ),
         ),

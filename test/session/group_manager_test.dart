@@ -1,4 +1,7 @@
 import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:offline_location/ble/ephemeral_id.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:offline_location/session/group.dart';
@@ -122,6 +125,67 @@ void main() {
       expect(await manager.invite('nosuchgroup', _m(2)), isNull);
       expect(await manager.leave('nosuchgroup'), isNull);
       expect(await manager.rename('nosuchgroup', 'x'), isNull);
+    });
+  });
+
+  group('joining and invitations', () {
+    test('joining mints our own identity rather than taking one offered', () async {
+      final key = SessionKey(Uint8List.fromList(List.generate(32, (i) => i)));
+      final a = await manager.join(key: key, name: 'the pub', selfName: 'me');
+      // A second phone joining the same group gets a different identity, which
+      // is what stops two people sharing one dot.
+      final other = GroupManager(
+        store: GroupStore(directory: () async => temp.path),
+      );
+      await other.load();
+      final b = Group.join(key: key, name: 'the pub', at: DateTime.now());
+      other.dispose();
+
+      expect(a.self.value, isNot(b.self.value));
+      expect(a.roster.map((m) => m.name), ['me']);
+    });
+
+    /// This phone cannot mint an identity for somebody else, so a delivered
+    /// invitation is a log entry and not a membership. Recording it as a member
+    /// would put a person on the roster who may never have tapped accept.
+    test('a delivered invitation is recorded without adding a member', () async {
+      final g = await manager.create(name: 'the pub');
+      await manager.recordInvitation(g.id, 'peer-1');
+
+      final after = manager.byId(g.id)!;
+      expect(after.others, isEmpty);
+      expect(after.pendingInvitations().map((i) => i.peerId), ['peer-1']);
+    });
+
+    test('an invitation older than a day stops being news', () async {
+      final g = await manager.create(name: 'the pub');
+      await manager.recordInvitation(g.id, 'peer-1');
+
+      final after = manager.byId(g.id)!;
+      final later = DateTime.now().add(const Duration(days: 2));
+      expect(after.pendingInvitations(now: later), isEmpty);
+    });
+
+    test('invitations survive a rename', () async {
+      final g = await manager.create(name: 'the pub');
+      await manager.recordInvitation(g.id, 'peer-1');
+      await manager.rename(g.id, 'the other pub');
+
+      final after = manager.byId(g.id)!;
+      expect(after.name, 'the other pub');
+      expect(after.pendingInvitations(), hasLength(1));
+    });
+
+    test('invitations survive being written and read back', () async {
+      final g = await manager.create(name: 'the pub');
+      await manager.recordInvitation(g.id, 'peer-1');
+
+      final reloaded = GroupManager(
+        store: GroupStore(directory: () async => temp.path),
+      );
+      await reloaded.load();
+      expect(reloaded.byId(g.id)!.pendingInvitations(), hasLength(1));
+      reloaded.dispose();
     });
   });
 }

@@ -28,6 +28,7 @@ import '../platform/sensor_reorder.dart';
 import '../platform/sensor_stream.dart';
 import '../uwb/uwb_coordinator.dart';
 import '../uwb/uwb_transport.dart';
+import '../ble/group_inviter.dart';
 import 'group.dart';
 import 'track.dart';
 
@@ -120,6 +121,7 @@ class LiveSession extends ChangeNotifier {
     this.useForegroundService = true,
     String userName = '',
     this.onPeerName,
+    this.onGroupInvite,
   })  : config = config ?? const EngineConfig(),
         _userName = userName;
 
@@ -143,6 +145,18 @@ class LiveSession extends ChangeNotifier {
 
   /// Called when the peer says what to call them. Fires only on a change.
   final ValueChanged<String>? onPeerName;
+
+  /// Called when the peer invites us into a group.
+  ///
+  /// Surfaced rather than acted on, because joining a group is consent: every
+  /// member can see roughly where you are, including people you have never
+  /// paired with and may never have met. A friend being able to add you to that
+  /// without asking would make the pairing a bigger promise than it was when
+  /// you made it.
+  ///
+  /// Fires on the arriving frame and not on a decision — whether the user then
+  /// accepts is the app's business, and this class does not persist groups.
+  final void Function(GroupInvitation invitation)? onGroupInvite;
 
   LiveStatus _status = LiveStatus.idle;
   String? _error;
@@ -474,6 +488,10 @@ class LiveSession extends ChangeNotifier {
       _onPeerNameFrame(message.payload);
       return;
     }
+    if (message.type == ControlFrameType.groupInvite) {
+      _onGroupInviteFrame(message.payload);
+      return;
+    }
     if (message.type == ControlFrameType.align) {
       final engine = _engine;
       if (engine == null || !_sessionStartInjected) return;
@@ -483,6 +501,31 @@ class LiveSession extends ChangeNotifier {
       return;
     }
     _uwb?.onControlMessage(message);
+  }
+
+  /// An invitation into a group, from the friend on the other end of this link.
+  ///
+  /// Not an engine event, and deliberately: it changes nothing about where
+  /// anybody is, produces no estimate, and must not land in the log — a
+  /// recording that replayed an invitation would be a recording that re-joined
+  /// a group every time it was opened.
+  ///
+  /// A frame that will not decode is dropped in silence. It is the one frame
+  /// that hands over a key, so a lenient read is the wrong instinct here.
+  void _onGroupInviteFrame(Uint8List payload) {
+    final invite = GroupInviter.decode(payload);
+    if (invite == null) return;
+
+    onGroupInvite?.call(GroupInvitation(
+      key: invite.key,
+      groupName: invite.name,
+      sender: invite.sender,
+      // Who handed it to us, in *our* terms. The frame cannot say this — it
+      // carries the sender's group-scoped member id, which means nothing until
+      // we are in the group — and this is the one place that knows, because
+      // this session is the pairing.
+      fromPeerName: _peerNameHeard,
+    ));
   }
 
   /// Turns a peer's GNSS frame into an event and feeds it to the engine.
@@ -1022,4 +1065,32 @@ class LiveSession extends ChangeNotifier {
     unawaited(_teardown());
     super.dispose();
   }
+}
+
+/// An invitation into a group, as it reached this phone.
+///
+/// A plain value rather than an event: it changes nothing about where anybody
+/// is and must never reach the log, because a recording that replayed an
+/// invitation would re-join a group every time it was opened.
+class GroupInvitation {
+  /// The group's shared key. Everything the recipient needs to join.
+  final SessionKey key;
+
+  final String groupName;
+
+  /// Who sent it, in *group* terms. Meaningless until we are in the group, and
+  /// carried anyway so the roster knows who to credit.
+  final MemberId sender;
+
+  /// Who sent it, in terms the user recognises — the name of the friend whose
+  /// link it arrived on. Null when they have not announced one, in which case
+  /// the prompt has to make do without it.
+  final String? fromPeerName;
+
+  const GroupInvitation({
+    required this.key,
+    required this.groupName,
+    required this.sender,
+    this.fromPeerName,
+  });
 }

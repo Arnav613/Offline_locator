@@ -9,6 +9,7 @@ import '../../core/engine_state.dart';
 import '../../core/model.dart';
 import '../../core/types.dart';
 import '../../session/app_settings.dart';
+import '../../session/group.dart';
 import '../../session/live_session.dart';
 import '../../session/paired_session.dart';
 import '../../uwb/channel_uwb_transport.dart';
@@ -24,7 +25,18 @@ import 'source_pager.dart';
 /// event stream — so a recording of a night out replays into exactly this
 /// screen, frame for frame, on a laptop.
 class RadarScreen extends StatefulWidget {
-  final PairedSession session;
+  /// The pairing being located, for an ordinary two-phone session.
+  ///
+  /// Null exactly when [group] is set. The two are alternatives rather than
+  /// layers: a phone has one radio, and a group session and a pairwise one
+  /// would both be scanning, advertising and dialling over each other.
+  final PairedSession? session;
+
+  /// The group being located, when this is a group session.
+  ///
+  /// A group has no [PairedSession] and cannot be given one — it holds people
+  /// this phone may never have paired with, which is the whole point of it.
+  final Group? group;
 
   /// How to draw the numbers — units, haptics.
   final AppSettings settings;
@@ -47,14 +59,32 @@ class RadarScreen extends StatefulWidget {
   /// which is a thing that happens on the radar screen or nowhere.
   final ValueChanged<PairedSession>? onSessionUpdated;
 
+  /// Called when the friend on the other end invites us into a group.
+  ///
+  /// Handled by the app rather than here, because joining writes to the group
+  /// store and this screen owns a session, not a store. It arrives on this
+  /// screen because a pairwise link is the only place an invitation can arrive
+  /// — see [GroupInviter].
+  final void Function(GroupInvitation invitation)? onGroupInvite;
+
   const RadarScreen({
     super.key,
-    required this.session,
+    this.session,
+    this.group,
     required this.settings,
     required this.onEnd,
     required this.onExit,
     this.onSessionUpdated,
-  });
+    this.onGroupInvite,
+  }) : assert(
+          (session == null) != (group == null),
+          'a radar session locates exactly one pairing or exactly one group',
+        );
+
+  /// What to call whoever is being located, for the sentences on this screen.
+  String get title => group?.name.isNotEmpty ?? false
+      ? group!.name
+      : (group != null ? 'your group' : session!.peerName);
 
   @override
   State<RadarScreen> createState() => _RadarScreenState();
@@ -63,12 +93,17 @@ class RadarScreen extends StatefulWidget {
 class _RadarScreenState extends State<RadarScreen>
     with SingleTickerProviderStateMixin {
   late final LiveSession _live = LiveSession(
-    config: widget.session.engineConfig(),
+    config: widget.session?.engineConfig(),
     transport: ChannelBleTransport(),
-    uwbTransport: ChannelUwbTransport(),
-    sessionKey: widget.session.key,
+    // No ranging in a group: `UwbCoordinator` negotiates between exactly two
+    // phones, and which of a group's several links it would belong to is a
+    // question nobody has answered. See `LiveSession._startGroupLink`.
+    uwbTransport: widget.group == null ? ChannelUwbTransport() : null,
+    sessionKey: widget.session?.key,
+    group: widget.group,
     userName: widget.settings.userName,
     onPeerName: _onPeerName,
+    onGroupInvite: (invitation) => widget.onGroupInvite?.call(invitation),
   );
 
   /// Stores the name the peer announced, so it survives the app being closed.
@@ -88,9 +123,13 @@ class _RadarScreenState extends State<RadarScreen>
   /// else.
   void _onPeerName(String name) {
     if (!mounted) return;
-    if (widget.session.nameChosenHere) return;
-    if (name == widget.session.peerName) return;
-    widget.onSessionUpdated?.call(widget.session.copyWith(peerName: name));
+    final session = widget.session;
+    // A group announces names through the roster, not through the pairwise
+    // name frame, and there is no pairing here to write one onto.
+    if (session == null) return;
+    if (session.nameChosenHere) return;
+    if (name == session.peerName) return;
+    widget.onSessionUpdated?.call(session.copyWith(peerName: name));
   }
 
   /// Drives the sweep, the arrival flare, and the smoothing below.
@@ -227,7 +266,7 @@ class _RadarScreenState extends State<RadarScreen>
     final state = _live.state;
     if (state == null || !widget.settings.haptics) return;
 
-    final readout = RadarReadout.from(state, peerName: widget.session.peerName);
+    final readout = RadarReadout.from(state, peerName: widget.title);
     if (readout.together && !_wasTogether) {
       HapticFeedback.heavyImpact();
     }
@@ -312,8 +351,12 @@ class _RadarScreenState extends State<RadarScreen>
     if (t == null || dbm == null || t == _lastCalibrationObservation) return;
     _lastCalibrationObservation = t;
 
-    final existing = widget.session.bleCalibration;
-    widget.onSessionUpdated?.call(widget.session.copyWith(
+    final session = widget.session;
+    // The calibration is a property of two particular radios, so there is
+    // nowhere to put one in a group.
+    if (session == null) return;
+    final existing = session.bleCalibration;
+    widget.onSessionUpdated?.call(session.copyWith(
       bleCalibration: existing == null
           ? BleRangeCalibration.first(dbm)
           : existing.merge(dbm),
@@ -336,7 +379,7 @@ class _RadarScreenState extends State<RadarScreen>
   /// is still made against the real estimate and never against an interpolated
   /// one.
   RadarReadout _readout(EngineState state) {
-    final real = RadarReadout.from(state, peerName: widget.session.peerName);
+    final real = RadarReadout.from(state, peerName: widget.title);
     return real.withDisplayValues(
       relativeBearing: real.relativeBearing == null ? null : _shownBearing,
       distanceM: real.distanceM == null ? null : _shownDistance,
@@ -354,7 +397,7 @@ class _RadarScreenState extends State<RadarScreen>
   @override
   Widget build(BuildContext context) {
     final state = _live.state;
-    final name = widget.session.peerName;
+    final name = widget.title;
 
     return Scaffold(
       appBar: AppBar(
@@ -443,7 +486,7 @@ class _RadarScreenState extends State<RadarScreen>
     DetailSheet.show(
       context,
       state: state,
-      peerName: widget.session.peerName,
+      peerName: widget.title,
       settings: widget.settings,
       onRendezvous: () => _live.act(UserAction.rendezvous),
       onAlign: () => _live.act(UserAction.align),
@@ -478,7 +521,7 @@ class _RadarScreenState extends State<RadarScreen>
         text: switch (availability.reason) {
           BleUnavailableReason.adapterOff =>
             'Bluetooth is off. Turn it on — nothing can reach '
-                '${widget.session.peerName} without it.',
+                '${widget.title} without it.',
           BleUnavailableReason.permissionDenied =>
             'Bluetooth permission was refused, so the two phones cannot find '
                 'each other.',
@@ -568,7 +611,7 @@ class _RadarScreenState extends State<RadarScreen>
       builder: (context) => AlertDialog(
         title: const Text('End the session?'),
         content: Text(
-          'The shared key is destroyed and ${widget.session.peerName} drops off '
+          'The shared key is destroyed and ${widget.title} drops off '
           'this phone. You would have to pair again from scratch.',
         ),
         actions: [

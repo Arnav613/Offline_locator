@@ -1,8 +1,14 @@
 import 'package:flutter/material.dart';
 
+import '../ble/channel_transport.dart';
+import '../ble/group_inviter.dart';
 import '../session/app_settings.dart';
+import '../session/group.dart';
+import '../session/group_manager.dart';
+import '../session/live_session.dart';
 import '../session/paired_session.dart';
 import 'design/design.dart';
+import 'group/group_screen.dart';
 import 'home/home_screen.dart';
 import 'onboarding/onboarding_screen.dart';
 import 'pairing/pair_screen.dart';
@@ -35,6 +41,11 @@ enum _Stage {
   home,
 
   settings,
+
+  /// The groups this phone belongs to. Its own stage rather than a section of
+  /// the hub, because making and leaving a group is a different act from going
+  /// to find somebody, and the hub's job is the second one.
+  groups,
 
   radar,
 }
@@ -120,6 +131,7 @@ class _Flow extends StatefulWidget {
 
 class _FlowState extends State<_Flow> {
   final PeerStore _store = PeerStore();
+  final GroupManager _groups = GroupManager();
 
   _Stage _stage = _Stage.loading;
 
@@ -135,6 +147,13 @@ class _FlowState extends State<_Flow> {
   /// deliberately does not follow, since tearing a live session down from a
   /// screen the user is not looking at is worse than the stale entry.
   PairedSession? _active;
+
+  /// The group being located, or about to be.
+  ///
+  /// The same invariant as [_active] and mutually exclusive with it: the radar
+  /// locates exactly one pairing or exactly one group, and a phone has one
+  /// radio to do it with.
+  Group? _activeGroup;
 
   /// Where leaving settings goes back to.
   ///
@@ -165,6 +184,10 @@ class _FlowState extends State<_Flow> {
   /// somebody" and "it does not".
   Future<void> _restore() async {
     final peers = await _store.load();
+    // Read alongside the pairings rather than when the groups screen opens, so
+    // the hub can offer a group on the first frame instead of growing one a
+    // moment later under the user's thumb.
+    await _groups.load();
     if (!mounted) return;
     setState(() {
       _peers = peers;
@@ -256,6 +279,110 @@ class _FlowState extends State<_Flow> {
     });
   }
 
+  /// Carries a group key to a paired friend, over a link brought up for it.
+  ///
+  /// The radio is borrowed for a few seconds and given straight back — see
+  /// [GroupInviter]. Nothing is added to the roster: this phone cannot mint an
+  /// identity for somebody else, so the friend becomes a member the first time
+  /// a session actually sees them, and until then what is recorded is that the
+  /// invitation was delivered.
+  Future<void> _onInvite(String groupId, String peerId) async {
+    final group = _groups.byId(groupId);
+    PairedSession? peer;
+    for (final p in _peers) {
+      if (p.id == peerId) peer = p;
+    }
+    if (group == null || peer == null) return;
+
+    final messenger = ScaffoldMessenger.of(context);
+    final name = peer.peerName;
+
+    final result = await GroupInviter(transport: ChannelBleTransport())
+        .invite(peerKey: peer.key, group: group);
+
+    if (result.delivered) {
+      await _groups.recordInvitation(groupId, peerId);
+    }
+    if (!mounted) return;
+
+    messenger.showSnackBar(SnackBar(
+      content: Text(switch (result.outcome) {
+        InviteOutcome.delivered => 'Invitation sent to $name.',
+        // Says what to do about it. The commonest cause by far is that their
+        // app is closed, and nothing in this app advertises while idle.
+        InviteOutcome.notFound =>
+          'Could not reach $name. They need the app open and to be nearby.',
+        InviteOutcome.radioUnavailable => 'Bluetooth is off.',
+        InviteOutcome.failed => 'Something went wrong inviting $name.',
+      }),
+    ));
+  }
+
+  /// Leaves a group: announce first, then destroy the key.
+  ///
+  /// The order is the whole of it and cannot be reversed — you cannot announce
+  /// your departure with a key you have already destroyed. See
+  /// [GroupManager.leave].
+  Future<void> _onLeaveGroup(String groupId) async {
+    await _groups.leave(groupId);
+    await _groups.forget(groupId);
+    if (!mounted) return;
+    setState(() {
+      if (_activeGroup?.id == groupId) {
+        _activeGroup = null;
+        if (_stage == _Stage.radar) _stage = _Stage.home;
+      }
+    });
+  }
+
+  /// Somebody we are paired with has invited us into a group.
+  ///
+  /// Asked rather than applied, because joining is consent: every member can
+  /// see roughly where you are, including people you have never paired with.
+  /// A friend being able to add you without asking would make the pairing a
+  /// bigger promise than it was when you made it.
+  Future<void> _onGroupInvite(GroupInvitation invitation) async {
+    // Already in it — a second invitation to a group we hold is somebody who
+    // has not heard yet, and re-joining would mint us a second identity and
+    // put us on everybody's screen twice.
+    for (final g in _groups.groups) {
+      if (g.key.toBase64() == invitation.key.toBase64()) return;
+    }
+
+    final from = invitation.fromPeerName ?? 'A friend';
+    final name = invitation.groupName.isEmpty
+        ? 'a group'
+        : '"${invitation.groupName}"';
+
+    final join = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Join $name?'),
+        content: Text(
+          '$from invited you. Everyone in the group will be able to see '
+          'roughly where you are, including people you have not paired with.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Not now'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Join'),
+          ),
+        ],
+      ),
+    );
+    if (!(join ?? false)) return;
+
+    await _groups.join(
+      key: invitation.key,
+      name: invitation.groupName,
+      selfName: widget.settings.userName,
+    );
+  }
+
   void _openSettings({required _Stage from}) {
     setState(() {
       _settingsFrom = from;
@@ -294,6 +421,7 @@ class _FlowState extends State<_Flow> {
           // Pairing is reachable from the hub now that a phone can add a second
           // friend, so backing out of it has somewhere to go — unless it was
           // entered with nobody known, which is the case `canPop` lets through.
+          case _Stage.groups:
           case _Stage.pairing:
             setState(() => _stage = _Stage.home);
           case _:
@@ -342,6 +470,28 @@ class _FlowState extends State<_Flow> {
           }),
           onAddFriend: () => setState(() => _stage = _Stage.pairing),
           onOpenSettings: () => _openSettings(from: _Stage.home),
+          onOpenGroups: () => setState(() => _stage = _Stage.groups),
+          groupCount: _groups.groups.length,
+        ),
+      _Stage.groups => ListenableBuilder(
+          listenable: _groups,
+          builder: (context, _) => GroupScreen(
+            groups: _groups.groups,
+            loaded: _groups.loaded,
+            peers: _peers,
+            onCreate: (name) => _groups.create(
+              name: name,
+              creatorName: widget.settings.userName,
+            ),
+            onInvite: _onInvite,
+            onLeave: _onLeaveGroup,
+            onStart: (group) => setState(() {
+              _activeGroup = group;
+              _active = null;
+              _stage = _Stage.radar;
+            }),
+            onBack: () => setState(() => _stage = _Stage.home),
+          ),
         ),
       _Stage.settings => SettingsScreen(
           settings: widget.settings,
@@ -355,13 +505,21 @@ class _FlowState extends State<_Flow> {
           onBack: _leaveSettings,
         ),
       // The `!` is the invariant this whole enum exists to hold: every path into
-      // [_Stage.radar] sets `_active` in the same `setState`.
+      // [_Stage.radar] sets exactly one of `_active` and `_activeGroup` in the
+      // same `setState`, and `RadarScreen` asserts the same thing.
       _Stage.radar => RadarScreen(
-          session: _active!,
+          session: _activeGroup == null ? _active! : null,
+          group: _activeGroup,
           settings: widget.settings,
-          onEnd: () => _onRemove(_active!.id),
-          onExit: () => setState(() => _stage = _Stage.home),
+          onEnd: _activeGroup != null
+              ? () => _onLeaveGroup(_activeGroup!.id)
+              : () => _onRemove(_active!.id),
+          onExit: () => setState(() {
+            _activeGroup = null;
+            _stage = _Stage.home;
+          }),
           onSessionUpdated: _onSessionUpdated,
+          onGroupInvite: _onGroupInvite,
         ),
     };
   }

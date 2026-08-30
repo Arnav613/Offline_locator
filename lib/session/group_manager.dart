@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../ble/ephemeral_id.dart';
 import 'group.dart';
 import 'group_store.dart';
 
@@ -59,6 +60,34 @@ class GroupManager extends ChangeNotifier {
     return group;
   }
 
+  /// Joins a group somebody invited us into.
+  ///
+  /// Our member id is minted here rather than taken from the invitation: it is
+  /// ours, and an identity somebody else chose for us is one they can hand to a
+  /// third party. See [Group.join].
+  Future<Group> join({
+    required SessionKey key,
+    required String name,
+    String selfName = '',
+  }) async {
+    final group = Group.join(
+      key: key,
+      name: name,
+      at: DateTime.now(),
+      selfName: selfName,
+    );
+    await _save(group);
+    return group;
+  }
+
+  /// Records that an invitation was delivered to a paired friend.
+  ///
+  /// Not a membership — this phone cannot mint an identity for somebody else,
+  /// so it genuinely does not know whether they joined. See
+  /// [Group.invitations].
+  Future<Group?> recordInvitation(String groupId, String pairedPeerId) =>
+      _mutate(groupId, (g) => g.invitationSent(pairedPeerId, DateTime.now()));
+
   /// Adds somebody, or renames them if the roster already knows them.
   ///
   /// The member id comes from the invitation exchange rather than from here —
@@ -113,6 +142,7 @@ class GroupManager extends ChangeNotifier {
       name: name.trim(),
       createdAt: group.createdAt,
       members: group.members,
+      invitations: group.invitations,
     );
     await _save(renamed);
     return renamed;

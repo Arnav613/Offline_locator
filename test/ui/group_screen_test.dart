@@ -14,6 +14,7 @@ Group _group({
   String name = 'the pub',
   int others = 0,
   int seed = 0,
+  Map<String, DateTime> invitations = const {},
 }) =>
     Group(
       key: SessionKey(Uint8List.fromList(List.generate(32, (i) => i + seed))),
@@ -25,6 +26,7 @@ Group _group({
         for (var i = 2; i <= others + 1; i++)
           _m(i): GroupMember(id: _m(i), name: 'friend$i'),
       },
+      invitations: invitations,
     );
 
 PairedSession _peer(String name) => PairedSession(
@@ -43,6 +45,8 @@ Future<void> _pump(
   void Function(String)? onCreate,
   void Function(String, String)? onInvite,
   void Function(String)? onLeave,
+  void Function(Group)? onStart,
+  VoidCallback? onBack,
 }) async {
   await tester.pumpWidget(MaterialApp(
     theme: AppTheme.dark(),
@@ -53,6 +57,8 @@ Future<void> _pump(
       onCreate: onCreate,
       onInvite: onInvite,
       onLeave: onLeave,
+      onStart: onStart,
+      onBack: onBack,
     ),
   ));
 }
@@ -195,6 +201,86 @@ void main() {
         (tester) async {
       await _pump(tester, groups: [_group()]);
       expect(find.byIcon(Icons.logout), findsNothing);
+    });
+  });
+
+  group('going to find everybody', () {
+    testWidgets('a group can be started the way a friend is', (tester) async {
+      Group? started;
+      final g = _group(others: 2);
+      await _pump(tester, groups: [g], onStart: (x) => started = x);
+
+      await tester.tap(find.text('Find everyone'));
+      await tester.pumpAndSettle();
+
+      expect(started?.id, g.id);
+    });
+
+    testWidgets('a screen with nowhere to go offers no way to start',
+        (tester) async {
+      await _pump(tester, groups: [_group()]);
+      expect(find.text('Find everyone'), findsNothing);
+    });
+
+    testWidgets('back is offered explicitly, since a stage is not a route',
+        (tester) async {
+      var back = false;
+      await _pump(tester, groups: [_group()], onBack: () => back = true);
+
+      await tester.tap(find.byIcon(Icons.arrow_back));
+      await tester.pumpAndSettle();
+      expect(back, isTrue);
+    });
+  });
+
+  group('invitations that have been sent', () {
+    /// This phone cannot tell that the friend it invited is the member who
+    /// later appears — the two identities live in different spaces on purpose —
+    /// so the screen says what was delivered and not who is coming.
+    testWidgets('a delivered invitation is shown as delivered, not as a member',
+        (tester) async {
+      final peer = _peer('Bob');
+      await _pump(
+        tester,
+        groups: [
+          _group(invitations: {peer.id: DateTime.now()}),
+        ],
+        peers: [peer],
+      );
+
+      expect(find.text('Invitations sent'), findsOneWidget);
+      expect(find.text('Bob — delivered'), findsOneWidget);
+      // Still nobody else in the group.
+      expect(find.text('Just you so far'), findsOneWidget);
+    });
+
+    testWidgets('an invitation to a pairing since removed still shows',
+        (tester) async {
+      await _pump(
+        tester,
+        groups: [
+          _group(invitations: {'gone': DateTime.now()}),
+        ],
+        peers: const [],
+      );
+      // The invitation still happened, so it does not vanish with the pairing.
+      expect(find.text('a friend — delivered'), findsOneWidget);
+    });
+
+    testWidgets('an invitation past its day is not shown', (tester) async {
+      final peer = _peer('Bob');
+      await _pump(
+        tester,
+        groups: [
+          _group(
+            invitations: {
+              peer.id: DateTime.now().subtract(const Duration(days: 3)),
+            },
+          ),
+        ],
+        peers: [peer],
+      );
+      expect(find.text('Invitations sent'), findsNothing);
     });
   });
 }

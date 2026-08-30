@@ -40,6 +40,11 @@ class GroupScreen extends StatelessWidget {
   /// screen's to choose — see [GroupManager.leave].
   final void Function(String groupId)? onLeave;
 
+  /// Goes and finds everybody — the same act as tapping a friend on the hub.
+  final void Function(Group group)? onStart;
+
+  final VoidCallback? onBack;
+
   const GroupScreen({
     super.key,
     required this.groups,
@@ -48,12 +53,24 @@ class GroupScreen extends StatelessWidget {
     this.onCreate,
     this.onInvite,
     this.onLeave,
+    this.onStart,
+    this.onBack,
   });
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Groups')),
+      appBar: AppBar(
+        title: const Text('Groups'),
+        leading: onBack == null
+            ? null
+            // Wired explicitly, because a stage is not a route and iOS has no
+            // back gesture to offer here. Same reasoning as the settings screen.
+            : IconButton(
+                onPressed: onBack,
+                icon: const Icon(Icons.arrow_back),
+              ),
+      ),
       floatingActionButton: groups.isEmpty
           ? null
           : FloatingActionButton.extended(
@@ -91,6 +108,7 @@ class GroupScreen extends StatelessWidget {
         peers: peers,
         onInvite: onInvite,
         onLeave: onLeave,
+        onStart: onStart,
       ),
     );
   }
@@ -110,18 +128,21 @@ class _GroupCard extends StatelessWidget {
   final List<PairedSession> peers;
   final void Function(String groupId, String peerId)? onInvite;
   final void Function(String groupId)? onLeave;
+  final void Function(Group group)? onStart;
 
   const _GroupCard({
     required this.group,
     required this.peers,
     this.onInvite,
     this.onLeave,
+    this.onStart,
   });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final others = group.others.toList();
+    final pending = group.pendingInvitations();
 
     return AppCard(
       child: Column(
@@ -173,6 +194,39 @@ class _GroupCard extends StatelessWidget {
                 ),
               ),
           ],
+          if (pending.isNotEmpty) ...[
+            const SizedBox(height: Spacing.md),
+            Text(
+              'Invitations sent',
+              style: theme.textTheme.labelMedium
+                  ?.copyWith(color: context.mutedColor),
+            ),
+            const SizedBox(height: Spacing.xs),
+            for (final invite in pending)
+              Padding(
+                padding: const EdgeInsets.only(bottom: Spacing.xs),
+                child: Text(
+                  '${_peerName(invite.peerId)} — delivered',
+                  style: theme.textTheme.bodySmall
+                      ?.copyWith(color: context.mutedColor),
+                ),
+              ),
+            Text(
+              // Says what the phone actually knows. Whether they tapped accept
+              // happened on their phone, out of earshot.
+              'They appear above once you are in the same place.',
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: context.mutedColor),
+            ),
+          ],
+          if (onStart != null) ...[
+            const SizedBox(height: Spacing.md),
+            FilledButton.icon(
+              onPressed: () => onStart!(group),
+              icon: const Icon(Icons.my_location),
+              label: const Text('Find everyone'),
+            ),
+          ],
           if (_invitable.isNotEmpty && onInvite != null) ...[
             const SizedBox(height: Spacing.sm),
             TextButton.icon(
@@ -195,6 +249,18 @@ class _GroupCard extends StatelessWidget {
         ],
       ),
     );
+  }
+
+  /// What to call a pairing an invitation went to.
+  ///
+  /// By id rather than by name, because two friends can share a name and the
+  /// invitation was sent over a particular pairing. A pairing since removed
+  /// falls back rather than vanishing: the invitation still happened.
+  String _peerName(String peerId) {
+    for (final p in peers) {
+      if (p.id == peerId) return p.peerName;
+    }
+    return 'a friend';
   }
 
   /// Friends who can be invited: everyone paired, since an invitation needs a

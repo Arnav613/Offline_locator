@@ -173,6 +173,27 @@ class Group {
   /// Everyone the roster knows about, tombstones included.
   final Map<MemberId, GroupMember> members;
 
+  /// Invitations delivered but not yet visible as members, by pairing id.
+  ///
+  /// ## Why a sent invitation cannot simply become a member
+  ///
+  /// The two identities are in different spaces on purpose. A pairing is
+  /// identified by the hash of a *pairwise* key; a member by a group-scoped
+  /// [MemberId] that its owner mints when they accept. This phone therefore
+  /// cannot say that the friend it invited is the member who later appears, and
+  /// guessing — by name, by timing — would occasionally merge two people into
+  /// one on a screen whose whole job is telling people apart.
+  ///
+  /// So this is a **log of what was sent**, not a roster of who is coming. It
+  /// says the invitation was delivered, which is genuinely all this phone
+  /// knows: whether the person then tapped accept happens on their phone, out
+  /// of earshot. They appear as a member the first time a session actually sees
+  /// them.
+  ///
+  /// Entries are dropped after [invitationTtl] rather than kept forever, since
+  /// an invitation from last week is not news about anything.
+  final Map<String, DateTime> invitations;
+
   /// The most members one group may hold.
   ///
   /// Ten, and the number comes from the radio rather than from the arithmetic.
@@ -190,9 +211,39 @@ class Group {
     required this.createdAt,
     this.name = '',
     this.members = const {},
+    this.invitations = const {},
   });
 
+  /// How long a delivered invitation stays on screen.
+  ///
+  /// A day. Long enough to cover "I invited them this afternoon and we are
+  /// meeting tonight", short enough that a group does not accumulate a list of
+  /// people who never came.
+  static const Duration invitationTtl = Duration(days: 1);
+
   /// Starts a group with nobody in it but its creator.
+  /// Joins a group somebody invited us into.
+  ///
+  /// The member id is minted here rather than handed over in the invitation:
+  /// it is ours, and an identity somebody else chose for us is an identity they
+  /// can hand to a third party. The others learn of it the first time a session
+  /// sees us, over [ControlFrameType.groupHello] and the roster gossip.
+  factory Group.join({
+    required SessionKey key,
+    required String name,
+    required DateTime at,
+    String selfName = '',
+  }) {
+    final self = MemberId.generate();
+    return Group(
+      key: key,
+      self: self,
+      name: name,
+      createdAt: at,
+      members: {self: GroupMember(id: self, name: selfName)},
+    );
+  }
+
   factory Group.create({
     required String name,
     required DateTime at,
@@ -222,6 +273,40 @@ class Group {
   Iterable<GroupMember> get others => roster.where((m) => m.id != self);
 
   bool get isFull => roster.length >= maxMembers;
+
+  /// Invitations still worth showing, newest first.
+  List<({String peerId, DateTime sentAt})> pendingInvitations({DateTime? now}) {
+    final cutoff = (now ?? DateTime.now()).subtract(invitationTtl);
+    final live = [
+      for (final e in invitations.entries)
+        if (e.value.isAfter(cutoff)) (peerId: e.key, sentAt: e.value),
+    ];
+    live.sort((a, b) => b.sentAt.compareTo(a.sentAt));
+    return live;
+  }
+
+  /// Records that an invitation reached a paired friend.
+  ///
+  /// Keyed by pairing id and not by name: two friends can share a name, and the
+  /// pairing is the thing the invitation was actually sent over.
+  Group invitationSent(String pairedPeerId, DateTime at) => Group(
+        key: key,
+        self: self,
+        name: name,
+        createdAt: createdAt,
+        members: members,
+        invitations: {...invitations, pairedPeerId: at},
+      );
+
+  /// Forgets one sent invitation, for a user who knows it came to nothing.
+  Group invitationCleared(String pairedPeerId) => Group(
+        key: key,
+        self: self,
+        name: name,
+        createdAt: createdAt,
+        members: members,
+        invitations: {...invitations}..remove(pairedPeerId),
+      );
 
   /// Folds one entry in, and returns the group that results.
   ///
@@ -304,6 +389,7 @@ class Group {
         name: name,
         createdAt: createdAt,
         members: next,
+        invitations: invitations,
       );
 
   Map<String, dynamic> toJson() => {
@@ -313,6 +399,9 @@ class Group {
         'self': self.value,
         'createdAt': createdAt.toIso8601String(),
         'members': [for (final m in members.values) m.toJson()],
+        'invitations': {
+          for (final e in invitations.entries) e.key: e.value.toIso8601String(),
+        },
       };
 
   /// Every field falls back rather than throwing, like `AppSettings.fromJson`:
@@ -330,6 +419,15 @@ class Group {
         continue;
       }
     }
+    final invitations = <String, DateTime>{};
+    final rawInvitations = j['invitations'];
+    if (rawInvitations is Map) {
+      for (final e in rawInvitations.entries) {
+        final at = DateTime.tryParse(e.value as String? ?? '');
+        if (at != null) invitations[e.key as String] = at;
+      }
+    }
+
     return Group(
       key: SessionKey.fromBase64(j['key'] as String),
       self: MemberId(j['self'] as String),
@@ -337,6 +435,7 @@ class Group {
       createdAt:
           DateTime.tryParse(j['createdAt'] as String? ?? '') ?? DateTime.now(),
       members: members,
+      invitations: invitations,
     );
   }
 }
