@@ -205,11 +205,14 @@ class _FlowState extends State<_Flow> {
       // radar starts when the user asks for it, because starting a session —
       // radios, sensors, wake lock — should happen because someone wanted it
       // and not because they opened an app.
-      _stage = !widget.settings.onboarded
-          ? _Stage.onboarding
-          : peers.isEmpty
-              ? _Stage.pairing
-              : _Stage.home;
+      // The hub, whether or not anybody is paired yet. It used to divert to
+      // pairing on an empty list, which made sense when pairing was the only
+      // thing the app did — but the hub now holds the way into groups, and a
+      // fresh install that never reaches it cannot discover that groups exist
+      // at all. An empty hub has something to say for itself; a screen the
+      // user cannot get past does not.
+      _stage =
+          !widget.settings.onboarded ? _Stage.onboarding : _Stage.home;
     });
   }
 
@@ -265,17 +268,15 @@ class _FlowState extends State<_Flow> {
 
   /// Forgets one friend, destroying the key shared with them.
   ///
-  /// Where it leaves the user depends on who is left. Dropping someone back to
-  /// the pairing screen because they tidied up a list of three is the wrong
-  /// answer; dropping them there when the list is now empty is the only one,
-  /// since the hub has nothing left to show.
+  /// The user stays on the hub however many are left, including none. Being
+  /// thrown onto the pairing screen for tidying up a list is a punishment for
+  /// housekeeping, and the empty hub now says what to do about being empty.
   Future<void> _onRemove(String id) async {
     final peers = await _store.remove(id);
     if (!mounted) return;
     setState(() {
       _peers = peers;
       if (_active?.id == id) _active = null;
-      if (peers.isEmpty) _stage = _Stage.pairing;
     });
   }
 
@@ -392,15 +393,13 @@ class _FlowState extends State<_Flow> {
 
   /// Leaves settings for wherever it was opened from.
   ///
-  /// Re-checks the peer list rather than trusting [_settingsFrom], because
-  /// settings is the one screen that can empty it: forgetting your last friend
-  /// while standing on it would otherwise send you back to a hub with nobody on
-  /// it, and `HomeScreen` is written on the promise that it always has at least
-  /// one.
+  /// Goes back where settings was entered from, whatever the peer list did
+  /// while the user was in there. It used to divert to pairing on an empty
+  /// list, because the hub could not be drawn without at least one friend;
+  /// [HomeScreen] now draws an empty state instead, so forgetting your last
+  /// friend in settings simply returns you to a hub that says so.
   void _leaveSettings() {
-    setState(() {
-      _stage = _peers.isEmpty ? _Stage.pairing : _settingsFrom;
-    });
+    setState(() => _stage = _settingsFrom);
   }
 
   @override
@@ -409,8 +408,10 @@ class _FlowState extends State<_Flow> {
     // because none of these stages is a route. Without this, a back press on
     // the radar leaves the app entirely while a session is running.
     return PopScope(
-      canPop: _stage == _Stage.onboarding ||
-          (_stage == _Stage.pairing && _peers.isEmpty),
+      // The hub is the root now, so backing out of it leaves the app — which is
+      // what a back press on a root screen should do, and what the pairing
+      // screen used to be responsible for.
+      canPop: _stage == _Stage.onboarding || _stage == _Stage.home,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         switch (_stage) {

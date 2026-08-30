@@ -35,8 +35,9 @@ import '../design/design.dart';
 /// rather than on the radar itself, which has one job and should not grow a
 /// second one.
 class HomeScreen extends StatefulWidget {
-  /// Everyone this phone knows, newest first. Never empty — the stage machine
-  /// sends an empty list to pairing instead of here.
+  /// Everyone this phone knows, newest first. May be empty: a fresh install
+  /// opens here rather than on pairing, because this is the only way in to
+  /// groups and a screen the user cannot get past hides them.
   final List<PairedSession> peers;
 
   /// The one the screen is currently about, or null to fall back to the first.
@@ -131,13 +132,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await Permissions.openSettings();
   }
 
-  /// The peer the screen is about.
+  /// The peer the screen is about, or null when this phone knows nobody.
   ///
-  /// Falls back to the first rather than to null. `active` is only unset on the
-  /// first frame after a removal, and a hub with nobody selected is a screen
-  /// with no button on it — the list is never empty here, so there is always a
-  /// defensible answer.
-  PairedSession get _peer => widget.active ?? widget.peers.first;
+  /// Falls back to the first when `active` is unset, which happens on the frame
+  /// after a removal. Null only when the list is genuinely empty.
+  PairedSession? get _peer =>
+      widget.active ?? (widget.peers.isEmpty ? null : widget.peers.first);
 
   @override
   Widget build(BuildContext context) {
@@ -172,13 +172,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             padding: const EdgeInsets.fromLTRB(
                 Spacing.md, Spacing.xs, Spacing.md, Spacing.xl),
             children: [
-              _PeerCard(session: session),
-              const CardGap(),
-              _StartButton(
-                peerName: session.peerName,
-                enabled: ready,
-                onPressed: () => widget.onStart(session),
-              ),
+              if (session == null)
+                _NobodyCard(onAddFriend: widget.onAddFriend)
+              else ...[
+                _PeerCard(session: session),
+                const CardGap(),
+                _StartButton(
+                  peerName: session.peerName,
+                  enabled: ready,
+                  onPressed: () => widget.onStart(session),
+                ),
+              ],
               if (!ready) ...[
                 const SizedBox(height: Spacing.xs),
                 Text(
@@ -205,7 +209,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       for (final peer in widget.peers)
                         _PeerRow(
                           peer: peer,
-                          selected: peer.id == session.id,
+                          selected: peer.id == session?.id,
                           onTap: () => widget.onSelect(peer),
                         ),
                     ],
@@ -223,14 +227,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               // on the screen you are on when you think of it. Removing a
               // friend does not: that is a destructive action about a list, and
               // it belongs with the list, in settings.
-              OutlinedButton.icon(
-                onPressed: widget.onAddFriend,
-                icon: const Icon(Icons.person_add_alt_1_outlined, size: 20),
-                label: const Text('Pair with someone new'),
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size.fromHeight(52),
+              // Only once there is somebody. With an empty list the card at the
+              // top is already asking for exactly this, and two buttons for one
+              // action makes the screen look like it is pleading.
+              if (session != null)
+                OutlinedButton.icon(
+                  onPressed: widget.onAddFriend,
+                  icon: const Icon(Icons.person_add_alt_1_outlined, size: 20),
+                  label: const Text('Pair with someone new'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size.fromHeight(52),
+                  ),
                 ),
-              ),
               if (widget.onOpenGroups != null) ...[
                 const SizedBox(height: Spacing.sm),
                 OutlinedButton.icon(
@@ -262,6 +270,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// radar, a screen the user only reached after setup, and nowhere at all.
   List<Widget> _readiness(BuildContext context) {
     final session = _peer;
+    // Nobody paired yet is a legitimate state for this list: the permissions
+    // and sensors it checks are exactly what somebody should fix *before*
+    // pairing, so it names a friend only when there is one to name.
+    final who = session?.peerName ?? 'a friend';
+    final calibration = session?.bleCalibration;
     final p = _permissions;
 
     return [
@@ -283,7 +296,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           PermissionState.blocked =>
             'Refused for good. Only the Settings app can undo this.',
           _ => 'Not allowed yet. Nothing can reach '
-              '${session.peerName} without it.',
+              '$who without it.',
         },
         trailing: p.bluetooth.isGranted ||
                 p.bluetooth == PermissionState.unavailable
@@ -339,12 +352,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         // rather than configured, so having none is the correct state for a new
         // pairing and drawing it in red would be teaching the user to ignore
         // this list.
-        status: (session.bleCalibration?.isUsable ?? false)
+        status: (calibration?.isUsable ?? false)
             ? HealthStatus.ok
             : HealthStatus.unknown,
         label: 'Signal calibration',
-        detail: (session.bleCalibration?.isUsable ?? false)
-            ? 'Learned from ${session.bleCalibration!.samples} meetups. '
+        detail: (calibration?.isUsable ?? false)
+            ? 'Learned from ${calibration!.samples} meetups. '
                 'Distances from signal strength are to scale.'
             : 'Learns itself. Every time you confirm you are together, this '
                 'gets better.',
@@ -371,6 +384,51 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 }
 
 /// Who this phone is paired with, and for how much longer.
+/// The hub with nobody on it.
+///
+/// Takes the place of the peer card and the start button rather than sitting
+/// alongside them, so the screen has exactly one thing to do. It does not take
+/// the place of the whole hub: the readiness list is still worth reading before
+/// you pair, and the way into groups is below it.
+class _NobodyCard extends StatelessWidget {
+  final VoidCallback onAddFriend;
+
+  const _NobodyCard({required this.onAddFriend});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Nobody yet', style: theme.textTheme.titleMedium),
+          const SizedBox(height: Spacing.xs),
+          Text(
+            // Says the thing that catches everyone: this is not an app you can
+            // set up alone in advance. Both phones have to be in the same place
+            // once, because that meeting is what the estimate is measured from.
+            'Pairing happens with both phones together — that meeting is what '
+            'everything afterwards is measured from.',
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: context.mutedColor,
+            ),
+          ),
+          const SizedBox(height: Spacing.md),
+          FilledButton.icon(
+            onPressed: onAddFriend,
+            icon: const Icon(Icons.person_add_alt_1_outlined, size: 20),
+            label: const Text('Pair with someone'),
+            style: FilledButton.styleFrom(
+              minimumSize: const Size.fromHeight(52),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _PeerCard extends StatelessWidget {
   final PairedSession session;
 

@@ -183,10 +183,21 @@ class BrandMark extends StatefulWidget {
 
 class _BrandMarkState extends State<BrandMark>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 2600),
-  );
+  /// Made on demand, because most marks on screen are static and a ticker
+  /// nobody drives is a frame callback per mark forever.
+  ///
+  /// **Nullable rather than `late final`.** A lazy field read from `dispose`
+  /// builds the thing it is disposing, and building an [AnimationController]
+  /// there needs a [TickerMode] lookup on an element that has already been
+  /// deactivated — which asserts in debug and, with assertions off, quietly
+  /// makes a controller only to throw it away. Every read below goes through
+  /// the null check so nothing can create one on the way out.
+  AnimationController? _controller;
+
+  AnimationController get _c => _controller ??= AnimationController(
+        vsync: this,
+        duration: const Duration(milliseconds: 2600),
+      );
 
   @override
   void initState() {
@@ -197,16 +208,18 @@ class _BrandMarkState extends State<BrandMark>
   @override
   void didUpdateWidget(BrandMark old) {
     super.didUpdateWidget(old);
-    if (widget.animated && !_c.isAnimating) {
-      _c.repeat();
-    } else if (!widget.animated && _c.isAnimating) {
-      _c.stop();
+    if (widget.animated) {
+      if (!_c.isAnimating) _c.repeat();
+    } else {
+      // Deliberately not `_c`: a mark that was never animated has no controller
+      // and must not grow one just to be told to stop.
+      if (_controller?.isAnimating ?? false) _controller!.stop();
     }
   }
 
   @override
   void dispose() {
-    _c.dispose();
+    _controller?.dispose();
     super.dispose();
   }
 
